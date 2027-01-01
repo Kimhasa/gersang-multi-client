@@ -1,7 +1,9 @@
 name: CI
 
 on:
+  # Not for the tag of a release: what it is put on has been checked already.
   push:
+    branches: ["**"]
   pull_request:
 
 permissions:
@@ -17,17 +19,17 @@ env:
   # kept of it for the next run is smaller.
   CARGO_PROFILE_DEV_DEBUG: 0
 
-# The jobs run side by side. Each of them that builds Rust keeps what it built for the next
-# run, under a name of its own, whether or not it passed.
+# The jobs run side by side. What they build of the libraries is kept by the runs of `main`, for
+# all branches.
 jobs:
   page:
     name: 화면 빌드
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: yarn
@@ -43,31 +45,16 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
+      - uses: actions/checkout@v7
 
       # Asked first: it needs nothing built, and says no within seconds.
       - name: 형식 확인
         run: cargo fmt --all -- --check
 
-      - uses: actions/setup-node@v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          node-version: 24
-          cache: yarn
-
-      - uses: Swatinem/rust-cache@v2
-        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
-
-      - name: 화면 의존성 설치
-        run: yarn install --frozen-lockfile
-
-      # The app's build embeds the pages, so they are built before the app is.
-      - name: 화면 빌드
-        run: yarn build
 
       - name: 린트
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -81,37 +68,63 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - id: app
-            name: 앱
+          - name: 앱
+            cache: app
             packages: -p gersang-multi-client -p gmc-desktop
-            page: true
-          - id: engine
-            name: 게임 패치
+          # The engine's tests run whole patches, so they are two jobs, about as long as one another.
+          # The second has whatever the first has not.
+          - name: 패치, 생성, 삭제
+            cache: engine
             packages: -p gmc-engine -p gmc-game -p gmc-stage
+            tests: "patch:: make:: delete::"
+          - name: 적용, 설치, 복구, 그 외
+            cache: engine
+            packages: -p gmc-engine -p gmc-game -p gmc-stage
+            tests: "--skip patch:: --skip make:: --skip delete::"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: ${{ matrix.id }}
+          key: ${{ matrix.cache }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
 
-      # Only the app embeds the pages; the other parts are built without them.
-      - uses: actions/setup-node@v4
-        if: matrix.page
+      - name: 테스트
+        run: cargo test --locked ${{ matrix.packages }} -- ${{ matrix.tests }}
+        env:
+          # The engine's tests mostly wait for the disk. This drive is twice as quick as the one they
+          # would be on.
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+
+  # What a release puts up is what this makes of its commit, see `scripts/release.mjs`.
+  installer:
+    name: 설치 파일
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: yarn
 
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
       - name: 화면 의존성 설치
-        if: matrix.page
         run: yarn install --frozen-lockfile
 
-      - name: 화면 빌드
-        if: matrix.page
-        run: yarn build
+      - name: 설치 파일 빌드
+        run: yarn installer
 
-      - name: 테스트
-        run: cargo test --locked ${{ matrix.packages }}
+      - name: 설치, 실행, 업데이트, 제거 시험
+        run: scripts/try-installer.ps1
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: installer
+          path: dist/Gersang-Multi-Client-setup.exe
+          if-no-files-found: error
