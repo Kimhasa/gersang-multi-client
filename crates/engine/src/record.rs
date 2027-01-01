@@ -4,6 +4,7 @@
 //! had the first one says it is up to date, and only this record tells that it is not. A
 //! record that is lost, or that is of an older state of the folder, costs nothing but that.
 
+use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -57,8 +58,8 @@ impl Record {
         let mut record =
             Record { root: plan.root, version: plan.target, sources: plan.sources.clone(), files: plan.files.clone() };
         if let Some(old) = plan.start.and_then(|start| Record::read(records, plan.root, start)) {
-            let is_new = |file: &Planned| !plan.files.iter().any(|new| new.path.key() == file.path.key());
-            record.files.extend(old.files.into_iter().filter(is_new));
+            let replaced: HashSet<String> = plan.files.iter().map(|file| file.path.key()).collect();
+            record.files.extend(old.files.into_iter().filter(|file| !replaced.contains(&file.path.key())));
             let known: Vec<Version> = plan.sources.iter().map(|source| source.version).collect();
             record.sources.extend(old.sources.into_iter().filter(|source| !known.contains(&source.version)));
         }

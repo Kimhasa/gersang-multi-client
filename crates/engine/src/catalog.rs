@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gmc_game::{
     Bundle, Entry, GamePath, LAUNCHER, Latest, MARK, Manifest, NEXT_LAUNCHER, Server, ServerError, Stop, Version, fold,
@@ -21,10 +21,9 @@ const ASKED_AT_ONCE: usize = 4;
 /// this long after that, what does not fit together is taken for one that is not all there
 /// yet, and not for one of an unknown form.
 const YOUNG: Duration = Duration::from_secs(30 * 60);
-/// How long is waited between two looks at a patch that is being put up, and for how long in
-/// all. In units of the first wait of [`gmc_game::Patience`], which is half a second.
-const WAITS: [u32; 5] = [10, 20, 40, 80, 120];
-const WAITED_FOR: u32 = 1200;
+/// How long is waited between the looks at a patch that is being put up: ten minutes in all. In
+/// units of the first wait of [`gmc_game::Patience`], which is half a second.
+const WAITS: [u32; 13] = [10, 20, 40, 80, 120, 120, 120, 120, 120, 120, 120, 120, 120];
 /// More versions than this between two were never there. The folder is of some other game,
 /// or of long ago.
 const FARTHEST: u32 = 20_000;
@@ -65,20 +64,15 @@ impl<'a> Catalog<'a> {
     /// waited for if `patient` says so.
     pub fn open(server: &'a Server, host: &dyn Host, patient: bool) -> Result<Catalog<'a>, Reason> {
         let stop = &|| host.stop();
-        let unit = server.patience().first_wait;
-        let begun = Instant::now();
-        let mut looks = 0;
+        let mut waits = WAITS.iter().filter(|_| patient);
         loop {
             match Catalog::try_open(server, stop) {
                 Ok(catalog) => return Ok(catalog),
                 Err(NotYet::Never(reason)) => return Err(reason),
-                Err(NotYet::ComesLater) if !patient || begun.elapsed() > unit * WAITED_FOR => {
-                    return Err(Reason::NotReady);
-                }
                 Err(NotYet::ComesLater) => {
+                    let units = waits.next().ok_or(Reason::NotReady)?;
                     host.event(Event::Stage(Stage::Wait));
-                    wait(unit * WAITS[looks.min(WAITS.len() - 1)], stop)?;
-                    looks += 1;
+                    wait(server.patience().first_wait * *units, stop)?;
                     host.event(Event::Stage(Stage::Plan));
                 }
             }
@@ -274,9 +268,11 @@ impl<'a> Catalog<'a> {
     pub fn entry(&self, file: &Planned) -> Option<(&Arc<Bundle>, &Entry)> {
         let bundle = self.bundle(file.version?)?;
         let key = file.path.key();
+        // What is in them is compared first. It is done for every file of a plan, and a name takes
+        // a thousand times as long.
         let is_it = |entry: &&Entry| {
-            let is_named = entry.path.key() == key || is_launcher(&entry.path) && is_launcher(&file.path);
-            (entry.crc, entry.size) == (file.crc, file.size) && is_named
+            (entry.crc, entry.size) == (file.crc, file.size)
+                && (entry.path.key() == key || is_launcher(&entry.path) && is_launcher(&file.path))
         };
         Some((bundle, bundle.directory.entries.iter().find(is_it)?))
     }

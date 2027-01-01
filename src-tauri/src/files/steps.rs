@@ -10,7 +10,7 @@ use gmc_engine::{
 };
 use gmc_game::{GamePath, Version};
 
-use crate::model::{self, Damage, Folder, Model, Slot, Update, Why};
+use crate::model::{self, Client, Damage, Folder, Model, Slot, Update, Why};
 use crate::view::thousands;
 use crate::words;
 use crate::work::{Create, Ground, Install, InstallStage, InstallStep, Kind, Patch, Recovery, Said, Scan, Stage};
@@ -302,13 +302,18 @@ pub fn fit_begins(model: &mut Model, slot: Slot) -> bool {
     true
 }
 
+/// The files of this client are not changed any more.
+fn rests(client: &mut Client) {
+    client.repairs = false;
+    if client.update == Some(Update::Applies) {
+        client.update = Some(Update::Waits);
+    }
+}
+
 pub fn stage_begins(model: &mut Model, stage: engine::Stage) {
-    // One that was just at it is so no more.
-    for client in &mut model.clients {
-        client.repairs = false;
-        if client.update == Some(Update::Applies) {
-            client.update = Some(Update::Waits);
-        }
+    // Several clients may be changed at the same time: each until it is told what became of it.
+    if !matches!(stage, engine::Stage::Apply(_)) {
+        model.clients.iter_mut().for_each(rests);
     }
     match stage {
         engine::Stage::Resume => model.work.patch = Patch::Checks,
@@ -344,7 +349,7 @@ pub fn went_on(model: &mut Model, progress: &Progress) {
 pub fn settled(model: &mut Model, outcome: &ClientOutcome) {
     let repair = model.work.repair;
     let client = &mut model.clients[outcome.slot.index()];
-    client.repairs = false;
+    rests(client);
     match &outcome.result {
         Ok(Done::Patched(version) | Done::UpToDate(version)) => {
             client.version = Some(version.number());

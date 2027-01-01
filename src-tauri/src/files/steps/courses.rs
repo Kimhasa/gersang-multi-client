@@ -714,9 +714,14 @@ impl World {
             }
             _ => {
                 if let Some(at) = members.get(phase - 3).copied().filter(|at| open(done).contains(at)) {
-                    stage_begins(&mut self.model, engine::Stage::Apply(slot(at)));
-                    assert!(!self.model.can_run(at), "{at} could be run while its files are changed");
-                    let is_linked = self.files(at).is_some_and(|files| files.linked);
+                    let linked = |world: &World, at: Slot| world.files(at).is_some_and(|files| files.linked);
+                    let is_linked = linked(self, at);
+                    // Those with files of their own are changed at the same time.
+                    let others = open(done).into_iter().filter(|other| !is_linked && !linked(self, *other));
+                    for at in others.chain([at]).collect::<Vec<Slot>>() {
+                        stage_begins(&mut self.model, engine::Stage::Apply(slot(at)));
+                        assert!(!self.model.can_run(at), "{at} could be run while its files are changed");
+                    }
                     let main = self.files(0).map(|main| main.version);
                     let result = if is_linked && !repair && main != Some(target) {
                         Err(Reason::MainFirst)

@@ -1,43 +1,62 @@
 //! Fetching files out of bundles.
 //!
-//! One connection fills the line, so one is used. What comes in is unpacked, checked and
-//! written at once, and nothing of a bundle is kept but the files. A file only gets the name
-//! it waits under once it is whole and is what the bundle's directory says it is.
+//! Several lines to the server are open at once. One alone leaves a part of a fast connection
+//! unused, and is held up by every packet that gets lost on a poor one. Each of them takes the
+//! next files that no other has taken. What comes in is unpacked, checked and written at once,
+//! and nothing of a bundle is kept but the files. One that is not what the bundle's directory
+//! says it is does not stay. One that was being written when the app was ended is told by its
+//! length, or by what is in it: everything that waits from an earlier run is read before it is
+//! used.
 
+use std::collections::VecDeque;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use flate2::{Decompress, FlushDecompress, Status};
-use gmc_game::{Bundle, Entry, GamePath, Method, Server, ServerError, Stop, Version};
+use gmc_game::{Bundle, Entry, GamePath, Method, Reader, Server, ServerError, Stop, Version};
 
-use crate::hands::{Hands, NewFile, when_free};
+use crate::hands::{Hands, NewFile};
 
+/// How many lines are open at once, and how many bytes of a bundle one of them takes on at a
+/// time. With less than that a line would wait for answers more often, and with more the last
+/// of them would be left at work alone for longer.
+const LINES: usize = 4;
+const SHARE: u64 = 4 << 20;
 /// Files that are not wanted and take up less than this are let come in with the rest. It
 /// takes less time than another request does.
 const PASSED_OVER: u64 = 1 << 20;
 /// How often a file that comes damaged is fetched in all.
 const TRIES: u32 = 3;
-/// How many threads close, date and rename the files that are written, and how many files
-/// may wait for them.
+/// How many threads date the files that are written and hand them to the disk, and how many
+/// files may wait for them.
 const FINISHERS: usize = 4;
 const UNFINISHED: usize = 64;
 
-/// A file that is to be fetched.
+/// A file that is to be fetched. One that is ordered for several places comes in once, and is
+/// written to all of them on the way.
 #[derive(Debug, Clone)]
 pub struct Order<'a> {
     pub bundle: &'a Bundle,
     pub entry: &'a Entry,
-    /// Where it is put once it is whole.
+    /// Where it is put. There is nothing yet.
     pub to: PathBuf,
+}
+
+impl Order<'_> {
+    fn is_for_same(&self, other: &Order) -> bool {
+        (self.bundle.version, self.entry.at) == (other.bundle.version, other.entry.at)
+    }
 }
 
 /// Something that was got done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Got {
-    /// So many bytes of files that were ordered have come in.
+    /// So many bytes of files that were ordered have come in. They count once, for however many
+    /// places they are.
     Bytes(u64),
     /// This order is carried out.
     File(usize),
@@ -55,7 +74,7 @@ pub enum Failure {
     Disk(usize, io::Error),
 }
 
-/// Fetches files. Orders are carried out in the order they lie on the server.
+/// Fetches files, about in the order they lie on the server.
 pub fn fetch(
     server: &Server,
     orders: &[Order],
@@ -63,132 +82,167 @@ pub fn fetch(
     stop: Stop,
     got: &(dyn Fn(Got) + Sync),
 ) -> Result<(), Failure> {
-    let mut wanted: Vec<usize> = (0..orders.len()).collect();
-    wanted.sort_by_key(|at| (orders[*at].bundle.version, orders[*at].entry.at));
-    for bundle in wanted.chunk_by(|a, b| orders[*a].bundle.version == orders[*b].bundle.version) {
-        let mut wanted = bundle.to_vec();
-        for attempt in 1.. {
-            // What comes in a second time was counted already.
-            let counted = |what| {
-                if attempt == 1 || matches!(what, Got::File(_)) {
-                    got(what)
-                }
-            };
-            wanted = fetch_from_one(server, orders, &wanted, hands, stop, &counted)?;
-            let Some(damaged) = wanted.first().map(|at| &orders[*at]) else { break };
-            if attempt == TRIES {
-                return Err(Failure::Damaged(damaged.bundle.version, damaged.entry.path.clone()));
-            }
-        }
-    }
-    Ok(())
+    fetch_over(LINES, SHARE, &Work::new(orders, hands, stop, got), server)
 }
 
-/// Fetches the files `wanted`, which are of one bundle and in the order they lie in it.
-/// Returns those that came damaged.
-fn fetch_from_one(
-    server: &Server,
-    orders: &[Order],
-    wanted: &[usize],
-    hands: &Hands,
-    stop: Stop,
-    got: &(dyn Fn(Got) + Sync),
-) -> Result<Vec<usize>, Failure> {
-    let bundle = orders[wanted[0]].bundle;
-    let failed: Mutex<Option<(usize, io::Error)>> = Mutex::new(None);
-    let (finish, to_finish) = sync_channel::<(usize, NewFile)>(UNFINISHED);
-    let to_finish = Arc::new(Mutex::new(to_finish));
+fn fetch_over(lines: usize, share: u64, work: &Work, server: &Server) -> Result<(), Failure> {
+    let orders = work.orders;
+    let mut wanted: Vec<usize> = (0..orders.len()).collect();
+    wanted.sort_by_key(|at| (orders[*at].bundle.version, orders[*at].entry.at));
+    // Where no part of a file can be asked for, every line would fetch all of it.
+    let lines = if orders.iter().all(|order| order.bundle.file.in_parts) { lines } else { 1 };
+    for _ in 0..TRIES {
+        work.fetch(server, &parts(orders, &wanted, share), lines)?;
+        wanted.retain(|at| !work.is_done(*at));
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        // The rest came damaged.
+        work.again.store(true, Ordering::Relaxed);
+    }
+    let damaged = &orders[wanted[0]];
+    Err(Failure::Damaged(damaged.bundle.version, damaged.entry.path.clone()))
+}
 
-    let (fetched, damaged) = std::thread::scope(|scope| {
-        // Each end of the channel is held by those only who are at that end. So neither side
-        // waits for ever for the other, in whatever way that one ends.
-        for _ in 0..FINISHERS.min(wanted.len()) {
-            let (files, failed) = (Arc::clone(&to_finish), &failed);
-            scope.spawn(move || finish_all(&files, orders, hands, failed, got));
+/// Parts the orders `wanted`, which are in the order they lie on the server, among the lines.
+/// The files of a part lie close together in one bundle.
+fn parts<'w>(orders: &[Order], wanted: &'w [usize], share: u64) -> Vec<&'w [usize]> {
+    let near = |a: &usize, b: &usize| {
+        let (a, b) = (&orders[*a], &orders[*b]);
+        let gap = b.entry.at.checked_sub(a.entry.end);
+        a.is_for_same(b) || a.bundle.version == b.bundle.version && gap.is_some_and(|gap| gap <= PASSED_OVER)
+    };
+    let mut parts = Vec::new();
+    for mut run in wanted.chunk_by(near) {
+        while let Some(first) = run.first() {
+            let first = orders[*first].entry;
+            // One that is longer than that is a part of its own, with all the orders for it.
+            let end = first.end.max(first.at + share);
+            let count = run.iter().take_while(|at| orders[**at].entry.end <= end).count();
+            let (part, rest) = run.split_at(count);
+            parts.push(part);
+            run = rest;
         }
-        drop(to_finish);
-        let mut line = Line {
-            orders,
-            hands,
-            got,
-            finish,
-            failed: &failed,
-            damaged: Vec::new(),
-            piece: None,
-            buffer: vec![0; 256 << 10],
-        };
-        let mut reader = server.reader(&bundle.file);
-        // The same file ordered twice is read twice.
-        let gap = |a: &usize, b: &usize| orders[*b].entry.at.checked_sub(orders[*a].entry.end);
-        let near = |a: &usize, b: &usize| gap(a, b).is_some_and(|gap| gap <= PASSED_OVER);
-        let fetched = wanted.chunk_by(near).try_for_each(|run| {
-            let (from, to) = (orders[run[0]].entry.at, orders[run[run.len() - 1]].entry.end);
-            let (mut at, mut rest) = (from, run);
-            reader.read(from, to, stop, &mut |bytes| line.take(bytes, &mut at, &mut rest))
-        });
-        if let Some(file) = line.piece.take().and_then(|piece| piece.file) {
-            // What has come in of it is of no use to the next try.
-            let part = file.path().to_path_buf();
-            drop(file);
-            let _ = hands.remove_file(&part);
-        }
-        (fetched, line.damaged)
-    });
-    if let Some((order, e)) = lock(&failed).take() {
-        return Err(Failure::Disk(order, e));
     }
-    match fetched {
-        Ok(()) => Ok(damaged),
-        Err(ServerError::Changed | ServerError::NotThere) => Err(Failure::Changed),
-        Err(e) => Err(Failure::Server(e)),
-    }
+    parts
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// The name a file has while it is written.
-pub fn part_of(to: &Path) -> PathBuf {
-    to.with_extension("part")
+/// What the threads that fetch have in common.
+struct Work<'a> {
+    orders: &'a [Order<'a>],
+    hands: &'a Hands<'a>,
+    stop: Stop<'a>,
+    got: &'a (dyn Fn(Got) + Sync),
+    /// Which orders are carried out.
+    done: Vec<AtomicBool>,
+    /// Whether what comes in has come in before.
+    again: AtomicBool,
+    /// Why nothing more is fetched: what went wrong first.
+    failure: Mutex<Option<Failure>>,
+    is_over: AtomicBool,
 }
 
-/// Hands files that are written to the disk, and gives them the name they wait under.
-fn finish_all(
-    files: &Mutex<Receiver<(usize, NewFile)>>,
-    orders: &[Order],
-    hands: &Hands,
-    failed: &Mutex<Option<(usize, io::Error)>>,
-    got: &(dyn Fn(Got) + Sync),
-) {
-    loop {
-        let next = lock(files).recv();
-        let Ok((at, file)) = next else { return };
-        let order = &orders[at];
-        file.date(order.entry.time.since_1970().map(|seconds| UNIX_EPOCH + Duration::from_secs(seconds)));
-        match finish(file, &order.to, hands) {
-            Ok(()) => got(Got::File(at)),
-            Err(e) => drop(lock(failed).get_or_insert((at, e))),
+/// Ends the work of the others where a thread of it panics.
+struct Together<'w, 'a>(&'w Work<'a>);
+
+impl Drop for Together<'_, '_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.is_over.store(true, Ordering::Relaxed);
         }
     }
 }
 
-/// Closes a file that is written and known to be right, and gives it its name.
-pub fn finish(file: NewFile, to: &Path, hands: &Hands) -> io::Result<()> {
-    let part = file.path().to_path_buf();
-    file.hand_over()?;
-    drop(file);
-    when_free(|| hands.rename(&part, to))
+impl<'a> Work<'a> {
+    fn new(orders: &'a [Order<'a>], hands: &'a Hands<'a>, stop: Stop<'a>, got: &'a (dyn Fn(Got) + Sync)) -> Work<'a> {
+        Work {
+            orders,
+            hands,
+            stop,
+            got,
+            done: orders.iter().map(|_| AtomicBool::new(false)).collect(),
+            again: AtomicBool::new(false),
+            failure: Mutex::new(None),
+            is_over: AtomicBool::new(false),
+        }
+    }
+
+    /// How many bytes of its bundle a part takes up.
+    fn len(&self, part: &[usize]) -> u64 {
+        self.orders[part[part.len() - 1]].entry.end - self.orders[part[0]].entry.at
+    }
+
+    fn is_done(&self, order: usize) -> bool {
+        self.done[order].load(Ordering::Relaxed)
+    }
+
+    /// Ends the work, with what is noted first.
+    fn fail(&self, failure: Failure) {
+        lock(&self.failure).get_or_insert(failure);
+        self.is_over.store(true, Ordering::Relaxed);
+    }
+
+    /// Fetches the files of all `parts`, but for those that come damaged.
+    fn fetch(&self, server: &Server, parts: &[&[usize]], lines: usize) -> Result<(), Failure> {
+        let (finish, to_finish) = sync_channel::<(usize, NewFile)>(UNFINISHED);
+        let to_finish = Arc::new(Mutex::new(to_finish));
+        // Making a file takes its time, however small it is, and a large one fills the line. So
+        // both kinds are fetched at the same time: every second line begins with the largest.
+        let mut parts: VecDeque<&[usize]> = parts.iter().copied().collect();
+        if lines > 1 {
+            parts.make_contiguous().sort_by_cached_key(|part| self.len(part) / part.len() as u64);
+        }
+        let (lines, parts) = (lines.min(parts.len()), Mutex::new(parts));
+        std::thread::scope(|scope| {
+            // Each end of the channel is held by those only who are at that end. So neither side
+            // waits for ever for the other, in whatever way that one ends.
+            for _ in 0..FINISHERS {
+                let files = Arc::clone(&to_finish);
+                scope.spawn(move || self.finish_all(&files));
+            }
+            drop(to_finish);
+            for number in 0..lines {
+                let (finish, parts) = (finish.clone(), &parts);
+                let next = move || if number % 2 == 0 { lock(parts).pop_front() } else { lock(parts).pop_back() };
+                scope.spawn(move || {
+                    let _together = Together(self);
+                    Line { work: self, finish, piece: None, buffer: vec![0; 256 << 10] }.fetch_all(server, next);
+                });
+            }
+            drop(finish);
+        });
+        lock(&self.failure).take().map_or(Ok(()), Err)
+    }
+
+    /// Hands files that are written and known to be right to the disk.
+    fn finish_all(&self, files: &Mutex<Receiver<(usize, NewFile)>>) {
+        let _together = Together(self);
+        loop {
+            let next = lock(files).recv();
+            let Ok((at, file)) = next else { return };
+            let order = &self.orders[at];
+            file.date(order.entry.time.since_1970().map(|seconds| UNIX_EPOCH + Duration::from_secs(seconds)));
+            let handed = file.hand_over();
+            drop(file);
+            match handed {
+                Ok(()) => {
+                    self.done[at].store(true, Ordering::Relaxed);
+                    (self.got)(Got::File(at));
+                }
+                Err(e) => self.fail(Failure::Disk(at, e)),
+            }
+        }
+    }
 }
 
-/// Takes in what comes over the line, and makes files of it.
-struct Line<'a, 'b> {
-    orders: &'a [Order<'a>],
-    hands: &'a Hands<'a>,
-    got: &'b (dyn Fn(Got) + Sync),
+/// One of the lines. Takes in what comes over it, and makes files of it.
+struct Line<'w, 'a> {
+    work: &'w Work<'a>,
     finish: SyncSender<(usize, NewFile<'a>)>,
-    failed: &'b Mutex<Option<(usize, io::Error)>>,
-    damaged: Vec<usize>,
     piece: Option<Piece<'a>>,
     buffer: Vec<u8>,
 }
@@ -204,17 +258,54 @@ struct Piece<'a> {
     ended: bool,
     hasher: crc32fast::Hasher,
     written: u64,
-    /// `None` before the header is read, and once something about the file is wrong.
-    file: Option<NewFile<'a>>,
+    /// What is made of it: a file for every order, and none before the header is read.
+    files: Vec<(usize, NewFile<'a>)>,
     wrong: bool,
 }
 
-impl<'a> Line<'a, '_> {
+/// The order that could not be carried out because of the disk it goes to, and what is wrong.
+type Unwritten = (usize, io::Error);
+
+impl<'a> Line<'_, 'a> {
+    /// Fetches one part after the other until `next` has no more of them or the work is over.
+    fn fetch_all<'p>(&mut self, server: &Server, mut next: impl FnMut() -> Option<&'p [usize]>) {
+        let mut reader: Option<Reader> = None;
+        while let Some(part) = next() {
+            let file = &self.work.orders[part[0]].bundle.file;
+            // The same one goes on where it can: one that gets files only whole is in the middle
+            // of this one.
+            let mut same = reader.take().filter(|reader| reader.file == *file).unwrap_or_else(|| server.reader(file));
+            match self.fetch(&mut same, part) {
+                Ok(()) => reader = Some(same),
+                Err(ServerError::Changed | ServerError::NotThere) => return self.work.fail(Failure::Changed),
+                Err(e) => return self.work.fail(Failure::Server(e)),
+            }
+        }
+    }
+
+    fn fetch(&mut self, reader: &mut Reader, part: &[usize]) -> Result<(), ServerError> {
+        let work = self.work;
+        let (from, to) = (work.orders[part[0]].entry.at, work.orders[part[part.len() - 1]].entry.end);
+        let (mut at, mut rest) = (from, part);
+        let stop = || work.is_over.load(Ordering::Relaxed) || (work.stop)();
+        let read = reader.read(from, to, &stop, &mut |bytes| self.take(bytes, &mut at, &mut rest));
+        // What has come in of a file is of no use to the next try.
+        let _ = self.piece.take().map_or(Ok(()), |piece| piece.throw_away(work.hands));
+        read
+    }
+
     /// Takes the next bytes. `at` is where in the bundle they begin, and `rest` are the orders
     /// that are not carried out yet.
     fn take(&mut self, mut bytes: &[u8], at: &mut u64, rest: &mut &[usize]) -> Result<(), ServerError> {
-        while let ([order, later @ ..], false) = (*rest, bytes.is_empty()) {
-            let (order, entry) = (*order, self.orders[*order].entry);
+        let work = self.work;
+        // Notes that a disk has failed, and has the reading stop.
+        let fail = |(order, e): Unwritten| {
+            work.fail(Failure::Disk(order, e));
+            ServerError::Stopped
+        };
+        while let (Some(first), false) = (rest.first(), bytes.is_empty()) {
+            let first = &work.orders[*first];
+            let entry = first.entry;
             // Files between those that were ordered.
             let skipped = entry.at.saturating_sub(*at).min(bytes.len() as u64);
             bytes = &bytes[skipped as usize..];
@@ -222,80 +313,35 @@ impl<'a> Line<'a, '_> {
             if bytes.is_empty() {
                 break;
             }
+            let count = rest.iter().take_while(|at| work.orders[**at].is_for_same(first)).count();
+            let (orders, later) = rest.split_at(count);
             let len = (entry.end - *at).min(bytes.len() as u64);
             let (mine, others) = bytes.split_at(len as usize);
-            let mut piece = self.piece.take().unwrap_or_else(|| Piece::new(entry));
-            let taken = self.write(&mut piece, order, mine);
-            self.check(order, taken)?;
-            (self.got)(Got::Bytes(len));
+            let piece = self.piece.get_or_insert_with(|| Piece::new(entry));
+            piece.take(mine, work, orders, &mut self.buffer).map_err(fail)?;
+            if !work.again.load(Ordering::Relaxed) {
+                (work.got)(Got::Bytes(len));
+            }
             *at += len;
             bytes = others;
-            if *at < entry.end {
-                self.piece = Some(piece);
-                continue;
+            if *at == entry.end {
+                let is_right = piece.end(&mut self.buffer).map_err(fail)?;
+                if let Some(piece) = self.piece.take() {
+                    // A file that is damaged is thrown away, and not noted as carried out.
+                    if is_right { self.hand_on(piece) } else { piece.throw_away(work.hands).map_err(fail)? }
+                }
+                *rest = later;
             }
-            let ended = self.end(piece, order);
-            self.check(order, ended)?;
-            *rest = later;
         }
         Ok(())
     }
 
-    /// Notes that the disk has failed, and has the reading stop. Also where one of the others
-    /// has noted it.
-    fn check(&self, order: usize, done: io::Result<()>) -> Result<(), ServerError> {
-        let mut failed = lock(self.failed);
-        if let Err(e) = done {
-            failed.get_or_insert((order, e));
+    fn hand_on(&self, piece: Piece<'a>) {
+        for file in piece.files {
+            // Those at the other end only end before this does when they panic, and that is passed
+            // on.
+            let _ = self.finish.send(file);
         }
-        if failed.is_some() { Err(ServerError::Stopped) } else { Ok(()) }
-    }
-
-    fn write(&mut self, piece: &mut Piece<'a>, order: usize, bytes: &[u8]) -> io::Result<()> {
-        if piece.wrong {
-            return Ok(());
-        }
-        let begun;
-        let mut bytes = bytes;
-        if let Some(mut header) = piece.header.take() {
-            header.extend_from_slice(bytes);
-            match piece.entry.check_header(&header) {
-                Ok(None) => {
-                    piece.header = Some(header);
-                    return Ok(());
-                }
-                Ok(Some(len)) => {
-                    piece.file = Some(self.hands.create(&part_of(&self.orders[order].to))?);
-                    begun = header.split_off(len);
-                    bytes = &begun;
-                }
-                Err(_) => piece.wrong = true,
-            }
-        }
-        // Behind the packed bytes there may be a word on what they were.
-        let len = piece.left.min(bytes.len() as u64);
-        piece.left -= len;
-        piece.unpack(&bytes[..len as usize], &mut self.buffer)
-    }
-
-    fn end(&mut self, mut piece: Piece<'a>, order: usize) -> io::Result<()> {
-        // Nothing of a file without contents has come in, and its stream may have an end all
-        // the same.
-        piece.unpack(&[], &mut self.buffer)?;
-        let ended = piece.inflate.is_none() || piece.ended;
-        let is_whole = !piece.wrong && piece.header.is_none() && piece.left == 0 && ended;
-        let is_right = is_whole && piece.written == piece.entry.size && piece.hasher.finalize() == piece.entry.crc;
-        match piece.file {
-            // They only end before this does when they panic, and that is passed on.
-            Some(file) if is_right => drop(self.finish.send((order, file))),
-            file => {
-                self.damaged.push(order);
-                let part = file.as_ref().map(|file| file.path().to_path_buf());
-                drop(file);
-                part.map_or(Ok(()), |part| self.hands.remove_file(&part))?;
-            }
-        }
-        Ok(())
     }
 }
 
@@ -309,20 +355,71 @@ impl<'a> Piece<'a> {
             ended: false,
             hasher: crc32fast::Hasher::new(),
             written: 0,
-            file: None,
+            files: Vec::new(),
             wrong: false,
         }
     }
 
+    /// Takes the next bytes of what is packed, its header first.
+    fn take(&mut self, bytes: &[u8], work: &Work<'a>, orders: &[usize], buffer: &mut [u8]) -> Result<(), Unwritten> {
+        if self.wrong {
+            return Ok(());
+        }
+        let begun;
+        let mut bytes = bytes;
+        if let Some(mut header) = self.header.take() {
+            header.extend_from_slice(bytes);
+            match self.entry.check_header(&header) {
+                Ok(None) => {
+                    self.header = Some(header);
+                    return Ok(());
+                }
+                Ok(Some(len)) => {
+                    for order in orders {
+                        let file = work.hands.create(&work.orders[*order].to).map_err(|e| (*order, e))?;
+                        self.files.push((*order, file));
+                    }
+                    begun = header.split_off(len);
+                    bytes = &begun;
+                }
+                Err(_) => self.wrong = true,
+            }
+        }
+        // Behind the packed bytes there may be a word on what they were.
+        let len = self.left.min(bytes.len() as u64);
+        self.left -= len;
+        self.unpack(&bytes[..len as usize], buffer)
+    }
+
+    /// Nothing more of it comes. Answers whether it is whole and what it should be.
+    fn end(&mut self, buffer: &mut [u8]) -> Result<bool, Unwritten> {
+        // Nothing of a file without contents has come in, and its stream may have an end all
+        // the same.
+        self.unpack(&[], buffer)?;
+        let ended = self.inflate.is_none() || self.ended;
+        let is_whole = !self.wrong && self.header.is_none() && self.left == 0 && ended;
+        Ok(is_whole && self.written == self.entry.size && self.hasher.clone().finalize() == self.entry.crc)
+    }
+
+    fn throw_away(self, hands: &Hands) -> Result<(), Unwritten> {
+        let mut outcome = Ok(());
+        for (order, file) in self.files {
+            let path = file.path().to_path_buf();
+            drop(file);
+            outcome = outcome.and(hands.remove_file(&path).map_err(|e| (order, e)));
+        }
+        outcome
+    }
+
     /// Unpacks what has come in, checks it as far as it goes, and writes it down.
-    fn unpack(&mut self, mut bytes: &[u8], buffer: &mut [u8]) -> io::Result<()> {
-        let Some(file) = self.file.as_mut().filter(|_| !self.wrong) else { return Ok(()) };
-        let Some(inflate) = &mut self.inflate else {
-            self.written += bytes.len() as u64;
-            self.hasher.update(bytes);
-            return if bytes.is_empty() { Ok(()) } else { file.write(bytes) };
-        };
-        loop {
+    fn unpack(&mut self, mut bytes: &[u8], buffer: &mut [u8]) -> Result<(), Unwritten> {
+        if self.wrong || self.files.is_empty() {
+            return Ok(());
+        }
+        if self.inflate.is_none() {
+            return self.write(bytes);
+        }
+        while let Some(inflate) = &mut self.inflate {
             if self.ended {
                 // A stream that ends before its bytes do is not the one that was packed.
                 self.wrong |= !bytes.is_empty();
@@ -336,17 +433,8 @@ impl<'a> Piece<'a> {
             let (read, made) = ((inflate.total_in() - read) as usize, (inflate.total_out() - made) as usize);
             bytes = &bytes[read..];
             self.ended = status == Status::StreamEnd;
-            self.written += made as u64;
-            if self.written > self.entry.size {
-                // Whatever it is, it is not to fill the disk.
-                self.wrong = true;
-                return Ok(());
-            }
-            if made > 0 {
-                self.hasher.update(&buffer[..made]);
-                file.write(&buffer[..made])?;
-            }
-            if made < buffer.len() && bytes.is_empty() && !self.ended {
+            self.write(&buffer[..made])?;
+            if self.wrong || made < buffer.len() && bytes.is_empty() && !self.ended {
                 return Ok(());
             }
             if (read, made) == (0, 0) && !self.ended {
@@ -354,6 +442,21 @@ impl<'a> Piece<'a> {
                 return Ok(());
             }
         }
+        Ok(())
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> Result<(), Unwritten> {
+        self.written += bytes.len() as u64;
+        if self.written > self.entry.size {
+            // Whatever it is, it is not to fill the disk.
+            self.wrong = true;
+            return Ok(());
+        }
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.hasher.update(bytes);
+        self.files.iter_mut().try_for_each(|(order, file)| file.write(bytes).map_err(|e| (*order, e)))
     }
 }
 
@@ -369,6 +472,7 @@ mod tests {
     use super::*;
     use crate::disk;
     use crate::testing::{Caller, Tree, quick, tree_of, v};
+    use gmc_game::Patience;
     use gmc_stage::{Fault, Game, Stage as Made, bundle_path};
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -378,6 +482,10 @@ mod tests {
         made: Made,
         game: Game,
         version: u32,
+        /// How much a line takes on at a time. With very little, every file is fetched alone.
+        share: u64,
+        /// How long the server is given.
+        patience: Patience,
         dir: tempfile::TempDir,
         bytes: AtomicU64,
         files: AtomicUsize,
@@ -386,12 +494,18 @@ mod tests {
     impl Try {
         fn new(version: u32) -> Try {
             let game = Game::new();
+            let (made, dir) = (Made::new(&game), tempfile::tempdir().unwrap());
             let (bytes, files) = (AtomicU64::new(0), AtomicUsize::new(0));
-            Try { made: Made::new(&game), game, version, dir: tempfile::tempdir().unwrap(), bytes, files }
+            let patience = quick(&made).patience();
+            Try { made, game, version, share: SHARE, patience, dir, bytes, files }
+        }
+
+        fn one_by_one(version: u32) -> Try {
+            Try { share: 1, ..Try::new(version) }
         }
 
         fn fetch(&self, caller: &Caller, stop: Stop, want: impl Fn(&str) -> bool) -> Result<(), Failure> {
-            let server = quick(&self.made);
+            let server = quick(&self.made).with_patience(self.patience);
             let bundle = server.bundle(v(self.version), &|| false).unwrap();
             let entries = bundle.directory.entries.iter().filter(|entry| want(entry.path.as_str()));
             let to = |entry: &Entry| {
@@ -399,10 +513,11 @@ mod tests {
             };
             let mut orders: Vec<Order> = entries.map(|entry| Order { bundle: &bundle, entry, to: to(entry) }).collect();
             orders.reverse();
-            fetch(&server, &orders, &Hands::new(caller), stop, &|got| match got {
+            let (hands, got) = (Hands::new(caller), |got| match got {
                 Got::Bytes(len) => drop(self.bytes.fetch_add(len, Ordering::Relaxed)),
                 Got::File(_) => drop(self.files.fetch_add(1, Ordering::Relaxed)),
-            })
+            });
+            fetch_over(LINES, self.share, &Work::new(&orders, &hands, stop, &got), &server)
         }
 
         fn wanted(&self, want: impl Fn(&str) -> bool) -> Tree {
@@ -420,10 +535,14 @@ mod tests {
     #[test]
     fn files_arrive_as_they_were_packed() {
         for version in [34_799, 34_800, 34_801, 34_803, 34_804] {
-            let run = Try::new(version);
-            run.fetch(&Caller::new(), GO, |_| true).unwrap();
-            assert_eq!(run.found(), run.wanted(|_| true), "{version}");
-            assert_eq!(run.files.load(Ordering::Relaxed), run.found().len());
+            for run in [Try::new(version), Try::one_by_one(version)] {
+                run.fetch(&Caller::new(), GO, |_| true).unwrap();
+                assert_eq!(run.found(), run.wanted(|_| true), "{version}");
+                assert_eq!(run.files.load(Ordering::Relaxed), run.found().len());
+                // One question for the directory, and one for every part.
+                let asked = run.made.take_asked().iter().filter(|asked| asked.path == bundle_path(version)).count();
+                assert_eq!(asked, 1 + if run.share == 1 { run.found().len() } else { 1 }, "{version}");
+            }
         }
         // Only some of them, with others between.
         let run = Try::new(34_804);
@@ -432,8 +551,69 @@ mod tests {
         assert_eq!(run.found(), run.wanted(some));
     }
 
+    /// Parts are no longer than they may be and hold what lies close together. None of the files
+    /// is in two of them, and none is left out.
     #[test]
-    fn file_ordered_under_two_names_arrives_under_both() {
+    fn files_are_parted_among_the_lines() {
+        let mut game = Game::new();
+        let sizes = [10, 20_000, 500, 90_000, 10, 10, 2_000_000, 30_000, 10];
+        let names: Vec<String> = (0..sizes.len()).map(|at| format!("Assets/Data/{at}.dat")).collect();
+        game.patch(34_805, &names.iter().map(String::as_str).zip(sizes).collect::<Vec<_>>());
+        let made = Made::new(&game);
+        let server = quick(&made);
+        let bundle = server.bundle(v(34_805), &|| false).unwrap();
+        let of = |entry| Order { bundle: &bundle, entry, to: PathBuf::new() };
+        let orders: Vec<Order> = bundle.directory.entries.iter().map(of).collect();
+        let all: Vec<usize> = (0..orders.len()).collect();
+        for share in [1, 50_000, 200_000, u64::MAX / 2] {
+            let parts = parts(&orders, &all, share);
+            assert_eq!(parts.concat(), all, "{share}");
+            for part in &parts {
+                let len = orders[part[part.len() - 1]].entry.end - orders[part[0]].entry.at;
+                assert!(len <= share || part.len() == 1, "{share}: {part:?}");
+            }
+        }
+        assert_eq!(parts(&orders, &all, 1).len(), all.len());
+        assert_eq!(parts(&orders, &all, u64::MAX / 2).len(), 1);
+        // The large one between them is not wanted, and is not let come in with the rest.
+        let some: Vec<usize> = all.iter().copied().filter(|at| sizes[*at] < 1_000_000).collect();
+        assert_eq!(parts(&orders, &some, u64::MAX / 2), [&some[..6], &some[6..]]);
+        // A file that is ordered twice comes once, however long it is.
+        assert_eq!(parts(&orders, &[1, 1, 2], u64::MAX / 2), [&[1, 1, 2]]);
+        assert_eq!(parts(&orders, &[1, 1, 2], 1), [&[1, 1][..], &[2]]);
+    }
+
+    /// Each line would fetch all of the bundle, and pass over what the others are at.
+    #[test]
+    fn bundle_that_comes_only_whole_is_fetched_over_one_line() {
+        let run = Try::one_by_one(34_804);
+        run.made.fault("_patchdata_", Fault::Whole);
+        run.fetch(&Caller::new(), GO, |_| true).unwrap();
+        assert_eq!(run.found(), run.wanted(|_| true));
+        // For the directory, for the part that was asked for, and for all of it in place of that.
+        assert_eq!(run.made.take_asked().iter().filter(|asked| asked.path == bundle_path(34_804)).count(), 3);
+    }
+
+    #[test]
+    fn failure_of_one_line_ends_the_others() {
+        let run = Try::one_by_one(34_804);
+        let path = bundle_path(34_804);
+        let after = path.clone();
+        // The others get nothing for as long as this takes.
+        run.made.at_request(&path, 2, move |made| {
+            made.fault_times(&after, 1, Fault::Status(418));
+            made.fault(&after, Fault::Stall(0));
+        });
+        let begun = std::time::Instant::now();
+        let found = run.fetch(&Caller::new(), GO, |_| true);
+        assert!(matches!(found, Err(Failure::Server(ServerError::Odd(_)))), "{found:?}");
+        // They would have waited for an answer for as long as they are given.
+        assert!(begun.elapsed() < Duration::from_secs(10), "{:?}", begun.elapsed());
+        assert!(run.found().is_empty());
+    }
+
+    #[test]
+    fn file_ordered_for_several_places_comes_once() {
         let run = Try::new(34_804);
         let server = quick(&run.made);
         let bundle = server.bundle(v(34_804), &|| false).unwrap();
@@ -441,12 +621,67 @@ mod tests {
         let orders: Vec<Order> = entries
             .map(|(at, entry)| Order { bundle: &bundle, entry, to: run.dir.path().join(at.to_string()) })
             .collect();
-        fetch(&server, &orders, &Hands::new(&Caller::new()), GO, &|_| ()).unwrap();
-        assert_eq!(run.found().len(), orders.len());
-        for (at, order) in orders.iter().enumerate() {
-            let wanted = &run.game.patches[&34_804];
-            let wanted = wanted.iter().find(|(path, _)| *path == order.entry.path.as_str()).unwrap();
-            assert_eq!(run.found()[&at.to_string()], *wanted.1, "{at}");
+        for share in [1, SHARE] {
+            let (bytes, files) = (AtomicU64::new(0), AtomicUsize::new(0));
+            let got = |got| match got {
+                Got::Bytes(len) => drop(bytes.fetch_add(len, Ordering::Relaxed)),
+                Got::File(_) => drop(files.fetch_add(1, Ordering::Relaxed)),
+            };
+            run.made.take_asked();
+            let (caller, files_there) = (Caller::new(), || run.found());
+            fetch_over(LINES, share, &Work::new(&orders, &Hands::new(&caller), GO, &got), &server).unwrap();
+            let asked = if share == 1 { bundle.directory.entries.len() } else { 1 };
+            assert_eq!(run.made.take_asked().len(), asked);
+            let len: u64 = bundle.directory.entries.iter().map(|entry| entry.end - entry.at).sum();
+            assert_eq!((bytes.into_inner(), files.into_inner()), (len, orders.len()));
+            assert_eq!(files_there().len(), orders.len());
+            for (at, order) in orders.iter().enumerate() {
+                let wanted = &run.game.patches[&34_804];
+                let wanted = wanted.iter().find(|(path, _)| *path == order.entry.path.as_str()).unwrap();
+                assert_eq!(files_there()[&at.to_string()], *wanted.1, "{at}");
+                std::fs::remove_file(&order.to).unwrap();
+            }
+        }
+    }
+
+    /// The others can then have it where they are, and nothing is in their way.
+    #[test]
+    fn disk_that_fails_is_named_and_leaves_nothing_behind() {
+        let run = Try::new(34_804);
+        let server = quick(&run.made);
+        let bundle = server.bundle(v(34_804), &|| false).unwrap();
+        let packed = &run.game.patches[&34_804];
+        let places = ["good", "bad", "other"].map(|name| run.dir.path().join(name));
+        places.iter().for_each(|place| std::fs::create_dir(place).unwrap());
+        let orders: Vec<Order> = bundle
+            .directory
+            .entries
+            .iter()
+            .flat_map(|entry| places.iter().map(move |place| (entry, place)))
+            .map(|(entry, place)| Order { bundle: &bundle, entry, to: place.join(entry.path.name()) })
+            .collect();
+        for when in ["create", "write", "flush"] {
+            let bad = places[1].clone();
+            let is_bad = move |moment: &crate::host::Moment| match moment {
+                crate::host::Moment::Create(path) => when == "create" && path.starts_with(&bad),
+                crate::host::Moment::Write(path) => when == "write" && path.starts_with(&bad),
+                crate::host::Moment::Flush(path) => when == "flush" && path.starts_with(&bad),
+                _ => false,
+            };
+            let caller = Caller::failing_when(is_bad, disk::DISK_FULL);
+            let found = fetch(&server, &orders, &Hands::new(&caller), GO, &|_| ());
+            assert!(
+                matches!(&found, Err(Failure::Disk(at, e)) if at % 3 == 1 && disk::is_full(e)),
+                "{when}: {found:?}"
+            );
+            for place in &places {
+                for (name, bytes) in tree_of(place) {
+                    let (_, whole) = packed.iter().find(|(path, _)| path.ends_with(&name)).unwrap();
+                    assert!(bytes == *whole, "{when}: {name} in {place:?}");
+                }
+                std::fs::remove_dir_all(place).unwrap();
+                std::fs::create_dir(place).unwrap();
+            }
         }
     }
 
@@ -546,16 +781,20 @@ mod tests {
 
     #[test]
     fn pause_keeps_what_is_whole() {
-        let run = Try::new(34_804);
-        run.made.limit(Some(400_000));
-        let begun = std::time::Instant::now();
+        let mut run = Try::new(34_804);
+        run.patience.first_wait = Duration::from_secs(60);
+        let bundle = quick(&run.made).bundle(v(34_804), &|| false).unwrap();
+        let mut entries: Vec<&Entry> = bundle.directory.entries.iter().collect();
+        entries.sort_by_key(|entry| entry.at);
+        // The first file comes, and the second only in part. Then the connection is lost.
+        let comes = (entries[1].at + entries[1].end) / 2 - entries[0].at;
+        let path = bundle_path(34_804);
+        let after = path.clone();
+        run.made.at_request(&path, 2, move |made| made.fault(&after, Fault::Cut(comes)));
         let stop = || run.files.load(Ordering::Relaxed) > 0;
         let found = run.fetch(&Caller::new(), &stop, |_| true);
         assert!(matches!(found, Err(Failure::Server(ServerError::Stopped))), "{found:?}");
-        assert!(begun.elapsed() < Duration::from_secs(2));
         // Nothing is left of the one that was coming in.
-        let (found, wanted) = (run.found(), run.wanted(|_| true));
-        assert!((1..wanted.len()).contains(&found.len()), "{}", found.len());
-        assert!(found.iter().all(|(name, bytes)| wanted.get(name) == Some(bytes)));
+        assert_eq!(run.found(), run.wanted(|path| path == entries[0].path.as_str()));
     }
 }

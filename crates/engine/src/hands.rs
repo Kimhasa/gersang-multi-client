@@ -4,6 +4,7 @@
 //! had gone down right there. Once that has happened nothing is changed any more, so no code
 //! that would have run after the end can tidy up behind it.
 
+use std::convert::Infallible;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::windows::fs::OpenOptionsExt;
@@ -15,6 +16,10 @@ use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, FILE_SHARE_
 
 use crate::disk::{self, ACCESS_DENIED, Item, Thing};
 use crate::host::{Fate, Host, Moment};
+use crate::pool;
+
+/// How many threads delete the files of a folder. One takes twice as long, and more gain nothing.
+const REMOVERS: usize = 4;
 
 /// What changes the disk on behalf of one piece of work.
 pub struct Hands<'a> {
@@ -87,13 +92,15 @@ impl<'a> Hands<'a> {
 
     /// Makes a folder. Nothing is wrong with one that is there already.
     pub fn folder(&self, path: &Path) -> io::Result<()> {
-        match disk::look(path)? {
-            Some(item) if item.thing == Thing::Folder => Ok(()),
-            Some(_) => Err(io::ErrorKind::AlreadyExists.into()),
-            None => {
-                self.may(Moment::Folder(path))?;
-                fs::create_dir(path)
-            }
+        let is_folder = |item: Item| item.thing == Thing::Folder;
+        if let Some(item) = disk::look(path)? {
+            return if is_folder(item) { Ok(()) } else { Err(io::ErrorKind::AlreadyExists.into()) };
+        }
+        self.may(Moment::Folder(path))?;
+        match fs::create_dir(path) {
+            // Another thread was faster.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && disk::look(path)?.is_some_and(is_folder) => Ok(()),
+            made => made,
         }
     }
 
@@ -124,9 +131,12 @@ impl<'a> Hands<'a> {
 
     /// Deletes a file, or the link of one. Nothing is wrong with one that is gone.
     pub fn remove_file(&self, path: &Path) -> io::Result<()> {
-        let Some(item) = disk::look(path)? else { return Ok(()) };
+        disk::look(path)?.map_or(Ok(()), |item| self.remove_found(path, &item))
+    }
+
+    fn remove_found(&self, path: &Path, item: &Item) -> io::Result<()> {
         self.may(Moment::Remove(path))?;
-        release(path, &item)?;
+        release(path, item)?;
         gone(fs::remove_file(path))
     }
 
@@ -141,18 +151,22 @@ impl<'a> Hands<'a> {
     /// Deletes a folder of the app's own with everything in it. Links are only unlinked.
     /// What cannot be deleted is passed over, and the first of it comes back.
     pub fn clear(&self, dir: &Path) -> Result<(), (PathBuf, io::Error)> {
-        let mut first = None;
         let items = match disk::list(dir) {
             Ok(items) => items,
             Err(e) if disk::is_missing(&e) => return Ok(()),
             Err(e) => return Err((dir.to_path_buf(), e)),
         };
-        for item in items {
+        let (folders, files): (Vec<Item>, Vec<Item>) = items.into_iter().partition(|item| item.thing.is_like_folder());
+        let Ok(removed) = pool::map(&files, REMOVERS, |item| {
+            let path = dir.join(&item.name);
+            Ok::<_, Infallible>(self.remove_found(&path, item).map_err(|e| (path, e)))
+        });
+        let mut first = removed.into_iter().find_map(Result::err);
+        for item in folders {
             let path = dir.join(&item.name);
             let removed = match item.thing {
                 Thing::Folder => self.clear(&path),
-                thing if thing.is_like_folder() => self.remove_folder(&path).map_err(|e| (path, e)),
-                _ => self.remove_file(&path).map_err(|e| (path, e)),
+                _ => self.remove_folder(&path).map_err(|e| (path, e)),
             };
             first = first.or(removed.err());
         }

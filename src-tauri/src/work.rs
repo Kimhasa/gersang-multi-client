@@ -15,7 +15,8 @@ pub enum Patch {
     Paused,
     /// What was downloaded is looked through before it is used.
     Checks,
-    /// The files of this client are put in place. That is not interrupted.
+    /// Files are put in place. That is not interrupted. This client was begun last, and others
+    /// may be at it as well: see [`Model::at_it`].
     Applies(Slot),
     Failed,
 }
@@ -367,6 +368,15 @@ impl Model {
         if slots.len() == self.registered().len() { "게임".into() } else { names(slots) }
     }
 
+    /// The clients whose files are changed at this moment, `begun` being one of them.
+    pub fn at_it(&self, begun: Slot) -> String {
+        let is_at_it = |slot: &Slot| {
+            let client = &self.clients[*slot];
+            *slot == begun || client.repairs || client.update == Some(Update::Applies)
+        };
+        names(&(0..3).filter(is_at_it).collect::<Vec<Slot>>())
+    }
+
     /// The clients that have to be closed before the files of `slots` can be changed.
     pub fn in_the_way(&self, slots: &[Slot]) -> Option<String> {
         let main = slots.contains(&0);
@@ -552,7 +562,7 @@ impl Model {
         }
         if let Patch::Applies(slot) = self.work.patch {
             let what = if self.work.repair { "파일 복구" } else { "패치 적용" };
-            return Some(format!("{} {what} 후 앱 종료", CLIENTS[slot]));
+            return Some(format!("{} {what} 후 앱 종료", self.at_it(slot)));
         }
         None
     }

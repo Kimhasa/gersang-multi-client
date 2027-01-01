@@ -842,7 +842,7 @@ fn patch_foot(model: &Model, work: &Work) -> Foot {
         }
         Patch::Applies(slot) => {
             let what = if work.repair { "파일 복구" } else { "패치 적용" };
-            let note = format!("{} {what} 중", CLIENTS[slot]);
+            let note = format!("{} {what} 중", model.at_it(slot));
             band("", note.clone(), FootAct::PatchPause, "일시 정지").rate(work.percent).off(Some(note))
         }
         Patch::Checks => {

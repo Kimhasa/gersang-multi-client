@@ -153,6 +153,9 @@ pub struct RemoteFile {
     pub modified: Option<String>,
     /// How long before that it was put there, by the server's own clock.
     pub age: Option<Duration>,
+    /// Whether a part of it came when a part of it was asked for. Something between the PC and
+    /// the server may let files through only whole.
+    pub in_parts: bool,
 }
 
 /// A small file, all of it.
@@ -407,7 +410,14 @@ impl Head {
             (Some(now), Some(then)) => Some(Duration::from_secs(now.saturating_sub(then))),
             _ => None,
         };
-        RemoteFile { url: url.to_owned(), len, etag: self.etag.clone(), modified: self.modified.clone(), age }
+        RemoteFile {
+            url: url.to_owned(),
+            len,
+            etag: self.etag.clone(),
+            modified: self.modified.clone(),
+            age,
+            in_parts: self.status == 206,
+        }
     }
 
     fn tags_match(&self, file: &RemoteFile) -> bool {

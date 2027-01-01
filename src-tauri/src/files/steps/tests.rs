@@ -88,6 +88,28 @@ fn a_patch_is_downloaded_applied_and_over() {
     assert_eq!((model.work.patch, updates(&model)), (Patch::None, [None; 3]));
 }
 
+/// 2클 uses the files of 본클, and its own are changed once those are.
+#[test]
+fn clients_with_files_of_their_own_are_changed_at_the_same_time() {
+    use Update::{Applies, Done as Over, Failed, Waits};
+    let mut model = behind();
+    patch_begins(&mut model, Until::Applied);
+    for index in [0, 2] {
+        stage_begins(&mut model, engine::Stage::Apply(slot(index)));
+    }
+    assert_eq!(updates(&model), [Some(Applies), Some(Waits), Some(Applies)]);
+    assert_eq!(model.before_closing().unwrap(), "본클, 3클 패치 적용 후 앱 종료");
+    settled(&mut model, &outcome(0, Ok(Done::Patched(version(NEW)))));
+    assert_eq!(updates(&model), [Some(Over), Some(Waits), Some(Applies)]);
+    settled(&mut model, &outcome(2, Err(Reason::Held { path: GamePath::new("Gersang.exe").unwrap() })));
+    stage_begins(&mut model, engine::Stage::Apply(slot(1)));
+    assert_eq!(updates(&model), [Some(Over), Some(Applies), Some(Failed)]);
+    assert_eq!(model.before_closing().unwrap(), "2클 패치 적용 후 앱 종료");
+    // Planned anew, nothing is changed for the moment.
+    stage_begins(&mut model, engine::Stage::Plan);
+    assert_eq!(updates(&model)[1], Some(Waits));
+}
+
 #[test]
 fn a_server_that_fails_is_the_matter_of_no_client() {
     let mut model = behind();

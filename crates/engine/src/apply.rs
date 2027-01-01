@@ -6,10 +6,13 @@
 //! folder and the journal together say what is where, and [`Site::settle`] brings it to
 //! exactly the old state or exactly the new one.
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::convert::Infallible;
 use std::fs::File;
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use gmc_game::{GamePath, LAUNCHER, NoVersion, Version, fold, version_of};
 
@@ -20,15 +23,14 @@ use crate::journal::{self, Head, Journal, Move, Steps};
 use crate::make::write_mark;
 use crate::names::Names;
 use crate::ours::{Ours, no_rights};
-use crate::plan::{Plan, Planned, Purpose, contents_of};
+use crate::plan::{Plan, Planned, Purpose, Turn, contents_of};
 use crate::pool;
 use crate::reason::{Broken, Reason};
 use crate::run::FolderState;
 use crate::text::{self, Read};
 
-/// How many moves are written down at once, before the first of them is made. Every time
-/// the disk is made to write down its lines, it is waited for.
-const GROUP: usize = 64;
+/// How many folders are filled at once. See [`Site::put_all`].
+const MOVERS: usize = 4;
 
 /// The longest path the game can open, in the units Windows counts in. The app itself could
 /// go beyond that, and would make files the game does not find.
@@ -186,7 +188,7 @@ impl<'a> Site<'a> {
         let found = pool::map(&there, pool::threads(), |step| {
             when_free(|| disk::try_move(&step.path.under(&self.root))).map_err(|e| self.held(&step.path, &e))
         })?;
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         for (step, (id, names)) in there.iter().zip(found) {
             // A file that really has several names may turn up under more than one of them.
             if !seen.insert(id) && names < 2 {
@@ -234,7 +236,7 @@ impl<'a> Site<'a> {
         let moves = self.find_moves(plan).map_err(unchanged)?;
         self.lay_mark(plan).map_err(unchanged)?;
         self.check_ready(plan).map_err(unchanged)?;
-        let mut held = self.hold_launcher().map_err(unchanged)?;
+        let held = Mutex::new(self.hold_launcher().map_err(unchanged)?);
         self.try_moves(&moves).map_err(unchanged)?;
         clear().map_err(unchanged)?;
 
@@ -247,7 +249,7 @@ impl<'a> Site<'a> {
                 return Err(unchanged(Reason::disk("beginning the journal", &e)));
             }
         };
-        let moved = self.move_all(plan, &moves, &mut journal, &mut held);
+        let moved = self.move_all(plan, &moves, &mut journal, &held);
         // Others can read the files again, and the journal can be deleted.
         drop((journal, held));
         let Err(reason) = moved else { return Ok(self.lost(plan)) };
@@ -279,14 +281,15 @@ impl<'a> Site<'a> {
     /// Every file of the plan still lies ready. What is in them was checked when they were laid
     /// there.
     fn check_ready(&self, plan: &Plan) -> Result<(), Reason> {
-        for file in plan.all() {
+        let files: Vec<Planned> = plan.all().collect();
+        pool::each(&files, pool::threads(), |file| {
             let found = disk::look(&self.ours.fresh().join(file.name()))
                 .map_err(|e| Reason::disk("looking at a new file", &e))?;
             if found.is_none_or(|item| item.thing != Thing::File || item.len != file.size) {
-                return Err(Reason::Taken { path: file.path });
+                return Err(Reason::Taken { path: file.path.clone() });
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Keeps the launcher from being started. Being moved is no trouble for it.
@@ -299,67 +302,77 @@ impl<'a> Site<'a> {
         }
     }
 
-    fn move_all(&self, plan: &Plan, moves: &Moves, journal: &mut Journal, held: &mut Vec<File>) -> Result<(), Reason> {
-        let written = |e: &io::Error| Reason::disk("writing the journal", e);
-        if !moves.folders.is_empty() {
-            moves.folders.iter().for_each(|folder| journal.folder(folder));
-            journal.flush().map_err(|e| written(&e))?;
-            for folder in &moves.folders {
-                self.hands
-                    .folder(&folder.under(&self.root))
-                    .map_err(|e| Reason::disk(format!("making {folder}"), &e))?;
-            }
+    fn move_all(
+        &self,
+        plan: &Plan,
+        moves: &Moves,
+        journal: &mut Journal,
+        held: &Mutex<Vec<File>>,
+    ) -> Result<(), Reason> {
+        moves.folders.iter().for_each(|folder| journal.folder(folder));
+        moves.files.iter().for_each(|step| journal.note(step));
+        journal.flush().map_err(|e| Reason::disk("writing the journal", &e))?;
+        for folder in &moves.folders {
+            self.hands.folder(&folder.under(&self.root)).map_err(|e| Reason::disk(format!("making {folder}"), &e))?;
         }
-        self.hands.folder(&self.ours.aside()).map_err(|e| Reason::disk("making a folder", &e))?;
+        self.make_aside(&moves.files).map_err(|e| Reason::disk("making a folder", &e))?;
 
         let marks = usize::from(plan.mark().is_some());
         let (files, mark) = moves.files.split_at(moves.files.len() - marks);
-        for group in files.chunks(GROUP) {
-            self.move_group(group, journal, held, false)?;
+        for turn in files.chunk_by(|a, b| Turn::of(&a.path) == Turn::of(&b.path)) {
+            self.put_all(turn, held)?;
         }
         // F06: whatever a virus scanner took away meanwhile is missed before the folder says
         // that it is of the new version.
         if let Some(path) = self.lost_of(&plan.files).into_iter().next() {
             return Err(Reason::Taken { path });
         }
-        self.move_group(mark, journal, held, true)?;
+        mark.iter().try_for_each(|step| self.put(step, held, true))?;
         self.commit(plan.id()).map_err(|e| Reason::disk("writing down that all is in place", &e))
     }
 
-    fn move_group(
-        &self,
-        group: &[Move],
-        journal: &mut Journal,
-        held: &mut Vec<File>,
-        last: bool,
-    ) -> Result<(), Reason> {
-        for step in group {
-            if step.had == Some(true) {
-                self.make_aside(&step.path).map_err(|e| Reason::disk("making a folder", &e))?;
+    /// Makes the folders the old files are moved to.
+    fn make_aside(&self, steps: &[Move]) -> io::Result<()> {
+        let (aside, mut made) = (self.ours.aside(), HashSet::new());
+        self.hands.folder(&aside)?;
+        for folder in steps.iter().filter(|step| step.had == Some(true)).flat_map(|step| step.path.folders()) {
+            if made.insert(folder.key()) {
+                self.hands.folder(&folder.under(&aside))?;
             }
-            journal.note(step);
-        }
-        journal.flush().map_err(|e| Reason::disk("writing the journal", &e))?;
-        for step in group {
-            let (path, new) = (step.path.under(&self.root), self.ours.fresh().join(&step.name));
-            if fold(step.path.as_str()) == fold(LAUNCHER) {
-                held.push(when_free(|| disk::hold(&new)).map_err(|e| self.held(&step.path, &e))?);
-            }
-            let rename = |from: &Path, to: &Path| {
-                when_free(|| if last { self.hands.rename_through(from, to) } else { self.hands.rename(from, to) })
-                    .map_err(|e| self.held(&step.path, &e))
-            };
-            if step.had == Some(true) {
-                rename(&path, &step.path.under(&self.ours.aside()))?;
-            }
-            rename(&new, &path)?;
         }
         Ok(())
     }
 
-    /// Makes the folders a file needs to lie aside in.
-    fn make_aside(&self, path: &GamePath) -> io::Result<()> {
-        path.folders().try_for_each(|folder| self.hands.folder(&folder.under(&self.ours.aside())))
+    /// Puts new files in the place of old ones, side by side in different folders. Where two
+    /// threads move files into the same folder, Windows has them wait for each other so long that
+    /// all of it takes many times what one of them needs alone.
+    fn put_all(&self, steps: &[Move], held: &Mutex<Vec<File>>) -> Result<(), Reason> {
+        let mut folders: BTreeMap<Option<String>, Vec<&Move>> = BTreeMap::new();
+        for step in steps {
+            folders.entry(step.path.parent().map(|folder| folder.key())).or_default().push(step);
+        }
+        let mut folders: Vec<Vec<&Move>> = folders.into_values().collect();
+        // The one with the most files would be the last to be done otherwise.
+        folders.sort_by_key(|steps| Reverse(steps.len()));
+        pool::each(&folders, MOVERS, |steps| steps.iter().try_for_each(|step| self.put(step, held, false)))
+    }
+
+    /// Moves the old file aside and the new one into its place. With `through`, both are on the
+    /// disk when this returns, and with them everything that was moved before.
+    fn put(&self, step: &Move, held: &Mutex<Vec<File>>, through: bool) -> Result<(), Reason> {
+        let (path, new) = (step.path.under(&self.root), self.ours.fresh().join(&step.name));
+        if fold(step.path.as_str()) == fold(LAUNCHER) {
+            let launcher = when_free(|| disk::hold(&new)).map_err(|e| self.held(&step.path, &e))?;
+            held.lock().unwrap_or_else(PoisonError::into_inner).push(launcher);
+        }
+        let rename = |from: &Path, to: &Path| {
+            when_free(|| if through { self.hands.rename_through(from, to) } else { self.hands.rename(from, to) })
+                .map_err(|e| self.held(&step.path, &e))
+        };
+        if step.had == Some(true) {
+            rename(&path, &step.path.under(&self.ours.aside()))?;
+        }
+        rename(&new, &path)
     }
 
     fn commit(&self, plan: u64) -> io::Result<()> {
@@ -372,11 +385,12 @@ impl<'a> Site<'a> {
     }
 
     fn lost_of(&self, files: &[Planned]) -> Vec<GamePath> {
-        let is_there = |file: &&Planned| {
-            !disk::look(&file.path.under(&self.root))
+        let is_there = |file: &Planned| {
+            disk::look(&file.path.under(&self.root))
                 .is_ok_and(|item| item.is_some_and(|item| item.thing == Thing::File && item.len == file.size))
         };
-        files.iter().filter(is_there).map(|file| file.path.clone()).collect()
+        let Ok(there) = pool::map(files, pool::threads(), |file| Ok::<_, Infallible>(is_there(file)));
+        files.iter().zip(there).filter(|(_, there)| !there).map(|(file, _)| file.path.clone()).collect()
     }
 
     // --- Undoing ---
@@ -468,7 +482,7 @@ impl<'a> Site<'a> {
 
     /// Files that lie aside and that nothing tells of. They go back if their places are free.
     fn strays(&self, moves: &[Move]) -> Result<Vec<Move>, Reason> {
-        let known: std::collections::HashSet<String> = moves.iter().map(|step| step.path.key()).collect();
+        let known: HashSet<String> = moves.iter().map(|step| step.path.key()).collect();
         let mut files = Vec::new();
         files_in(&self.ours.aside(), "", &mut files).map_err(|e| Reason::disk("looking at what lies aside", &e))?;
         files

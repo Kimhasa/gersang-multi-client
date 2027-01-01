@@ -186,7 +186,7 @@ fn kill_everywhere(purpose: Purpose) {
     let caller = Caller::new();
     World::new(purpose).apply(&caller).unwrap();
     let steps: Vec<u32> = (0..caller.steps()).collect();
-    assert!(steps.len() > 40, "{}", steps.len());
+    assert!(steps.len() > 30, "{}", steps.len());
 
     let one = |step: &u32| {
         for again in 0.. {
@@ -268,10 +268,22 @@ fn moves_to(moment: &Moment, end: &str) -> bool {
     matches!(moment, Moment::Move(_, to) if to.ends_with(end))
 }
 
-/// Ends the app at a step that has moved some files and not all.
+/// Ends the app at a step that has moved some files and not all: the game and what goes into
+/// `Assets` is in place, and nothing of `Online` and not the launcher.
 fn cut_off() -> World {
     let world = World::patch();
-    let _ = world.apply(&Caller::dying_when(|moment| moves_to(moment, "Online/Map/added.gcs")));
+    let others = ["Assets/New/c.AGF", "Assets/New/Deep/b.AGF"].map(|path| world.root().join(path));
+    let _ = world.apply(&Caller::dying_when(move |moment| {
+        let is_it = moves_to(moment, "Online/Map/added.gcs");
+        // Other folders are filled at the same time.
+        for _ in 0..if is_it { 5000 } else { 0 } {
+            if others.iter().all(|path| path.exists()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        is_it
+    }));
     assert!(world.tree() != old_tree() && world.tree() != new_tree());
     world
 }

@@ -12,8 +12,8 @@ use crate::run::ClientOutcome;
 /// started on and from threads the work starts itself.
 pub trait Host: Sync {
     /// Whether the work is to stop. It is asked all the time, and heard within a moment while
-    /// files are fetched, copied, read or deleted. While the folder of a client is being
-    /// changed it is not: the work then stops once that client is done, before the next one.
+    /// files are fetched, copied, read or deleted. While the folders of clients are being
+    /// changed it is not: the work then stops once those are done, before the next ones.
     fn stop(&self) -> bool {
         false
     }
@@ -66,6 +66,8 @@ pub enum Stage {
     /// The new files are copied into the folders of the clients, beside the files of the game.
     Place,
     /// The files of this client are changed. Asking to stop is not heard until it is done.
+    /// Several of them may begin one right after the other, and are then changed at the same
+    /// time: each until [`Event::Client`] tells what became of it.
     Apply(Slot),
     /// The files of the main client are listed, copied and linked, for a client that is made.
     Copy,

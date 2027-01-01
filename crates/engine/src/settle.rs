@@ -1,6 +1,7 @@
 //! What an earlier run has left in the folder of a client: finishing it, undoing it, using
 //! it or throwing it away.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use gmc_game::{GamePath, Version};
@@ -59,14 +60,13 @@ impl Prepared {
         if plan.root != root || plan.start != version || plan.purpose == Purpose::Mend {
             return None;
         }
-        let waiting = waiting(ours);
-        let is_there = |name: &str, len: u64| waiting.iter().any(|(there, size)| there == name && *size == len);
-        let there: Vec<_> = plan.files.iter().filter(|file| is_there(&file.name(), file.size)).collect();
+        let waiting: HashMap<String, u64> = waiting(ours).into_iter().collect();
+        let there: Vec<_> = plan.files.iter().filter(|file| waiting.get(&file.name()) == Some(&file.size)).collect();
         Some(Prepared {
             target: plan.target,
             files: there.len() as u32,
             of_files: plan.files.len() as u32,
-            bytes: waiting.iter().map(|(_, len)| len).sum(),
+            bytes: waiting.values().sum(),
             fetched: there.iter().map(|file| file.packed).sum(),
             to_fetch: plan.files.iter().map(|file| file.packed).sum(),
         })

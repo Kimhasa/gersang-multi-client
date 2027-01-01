@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use gmc_game::{Block, GamePath, Install, Packed, Server, ServerError, Stop};
 use lzma_rust2::{Action, Lzma2Stream, Status};
 
-use crate::fetch::{finish, part_of, time_of};
+use crate::fetch::time_of;
 use crate::hands::{Hands, NewFile};
 use crate::meter::Meter;
 
@@ -123,8 +123,8 @@ pub enum Failure {
 
 /// Makes a file without contents, as whole as any other.
 pub fn write_empty(to: &Path, hands: &Hands) -> io::Result<()> {
-    hands.remove_file(&part_of(to))?;
-    finish(hands.create(&part_of(to))?, to, hands)
+    hands.remove_file(to)?;
+    hands.create(to)?.hand_over()
 }
 
 /// Why the bytes of a block are not taken in any more.
@@ -163,15 +163,15 @@ pub fn take_from_block(
             let Some(to) = wanted.get(&at) else { return Ok(()) };
             let mut write = || {
                 if file.is_none() {
-                    hands.remove_file(&part_of(to))?;
-                    file = Some(hands.create(&part_of(to))?);
+                    hands.remove_file(to)?;
+                    file = Some(hands.create(to)?);
                 }
                 match (&piece, &mut file) {
                     (Piece::Bytes(_, bytes), Some(file)) => file.write(bytes)?,
                     (Piece::End(_, true), Some(_)) => {
                         let file = file.take().expect("it is there");
                         file.date(install.files[at].modified.and_then(time_of));
-                        finish(file, to, hands)?;
+                        file.hand_over()?;
                     }
                     _ => {}
                 }
@@ -203,9 +203,9 @@ pub fn take_from_block(
         });
         // What was written of a file that did not get whole is of no use.
         if let Some(file) = file {
-            let part = file.path().to_path_buf();
+            let path = file.path().to_path_buf();
             drop(file);
-            let _ = hands.remove_file(&part);
+            let _ = hands.remove_file(&path);
         }
         let damaged = match (ended, read) {
             (Some(End::Enough), _) => return Ok(()),

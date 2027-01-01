@@ -1,8 +1,9 @@
 //! Laying the files of plans ready in the folders of the clients.
 //!
-//! Every file is fetched once and written straight to where the first client that needs it
-//! has the files that wait. The others copy it from there. There is no store in between: that
-//! would take room for another copy, and on another drive maybe.
+//! Every file is fetched once and written straight to where the clients that need it have the
+//! files that wait, all of them at the same time. There is no store in between: that would take
+//! room for another copy, and on another drive maybe. What only some of them have from before is
+//! copied to the others.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
@@ -16,7 +17,7 @@ use crate::apply::holds;
 use crate::catalog::Catalog;
 use crate::client::Slot;
 use crate::disk;
-use crate::fetch::{self, Failure, Got, Order, finish, part_of, time_of};
+use crate::fetch::{self, Failure, Got, Order, time_of};
 use crate::hands::{Hands, NewFile, when_free};
 use crate::host::Stage;
 use crate::meter::Meter;
@@ -184,13 +185,17 @@ impl Stock<'_> {
         let mut rereads = 0;
         loop {
             let orders = self.missing_everywhere(shelves);
-            let (packed, alone): (Vec<_>, Vec<_>) = orders.into_iter().partition(|(_, file)| file.version.is_none());
+            let (mut packed, alone): (Vec<_>, Vec<_>) =
+                orders.into_iter().partition(|(_, file)| file.version.is_none());
             if !alone.is_empty() {
                 // Next to a block of the install, the rest is little.
                 self.download(shelves, &alone, if packed.is_empty() { 0.8 } else { 0.1 })?;
                 continue;
             }
             if !packed.is_empty() {
+                // One of them gets it out of the install, and the others copy it.
+                let mut seen = HashSet::new();
+                packed.retain(|(_, file)| seen.insert(file.name()));
                 self.unpack(shelves, &packed)?;
                 continue;
             }
@@ -207,12 +212,14 @@ impl Stock<'_> {
         }
     }
 
-    /// The files that lie ready nowhere, each with the client it is fetched for.
+    /// The files that lie ready nowhere, for each of the clients that need them.
     fn missing_everywhere(&self, shelves: &[Shelf]) -> Vec<(usize, Planned)> {
-        let mut seen: HashSet<String> = shelves.iter().flat_map(|shelf| shelf.ready.iter().cloned()).collect();
+        let is_ready = |name: &String| shelves.iter().any(|shelf| shelf.ready.contains(name));
         let mut orders = Vec::new();
         for (at, shelf) in shelves.iter().enumerate() {
-            orders.extend(shelf.lacking().filter(|file| seen.insert(file.name())).map(|file| (at, file.clone())));
+            let mut seen = HashSet::new();
+            let lacks = |file: &&Planned| !is_ready(&file.name()) && seen.insert(file.name());
+            orders.extend(shelf.lacking().filter(lacks).map(|file| (at, file.clone())));
         }
         orders
     }
@@ -244,12 +251,15 @@ impl Stock<'_> {
             })
             .collect::<Option<_>>()
             .ok_or_else(|| Reason::Internal("a file of the plan is in no bundle".to_owned()))?;
+        let mut seen = HashSet::new();
+        // A file counts once, for however many clients it is.
+        let counts: Vec<u32> = files.iter().map(|(_, file)| u32::from(seen.insert(file.name()))).collect();
         let got = Mutex::new(Vec::new());
         let outcome = fetch::fetch(self.catalog.server, &orders, self.hands, self.stop, &|what| match what {
             Got::Bytes(len) => self.meter.add(len, 0),
             Got::File(at) => {
                 got.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(at);
-                self.meter.add(0, 1);
+                self.meter.add(0, counts[at]);
             }
         });
         for at in got.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner()) {
@@ -514,16 +524,15 @@ pub fn copy(
 ) -> Result<bool, NotCopied> {
     let mut source = disk::open_shared(from).map_err(NotCopied::From)?;
     let modified = disk::look(from).ok().flatten().and_then(|item| time_of(item.modified));
-    let part = part_of(to);
-    let mut new = hands.create(&part).map_err(NotCopied::To)?;
+    let mut new = hands.create(to).map_err(NotCopied::To)?;
     let outcome = pour(&mut source, &mut new, file.size, stop, meter).map(|copied| copied == (file.size, file.crc));
     if matches!(outcome, Ok(true)) {
         new.date(modified);
-        finish(new, to, hands).map_err(NotCopied::To)?;
+        new.hand_over().map_err(NotCopied::To)?;
         meter.add(0, 1);
     } else {
         drop(new);
-        let _ = hands.remove_file(&part);
+        let _ = hands.remove_file(to);
     }
     outcome
 }

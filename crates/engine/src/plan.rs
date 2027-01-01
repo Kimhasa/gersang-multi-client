@@ -141,24 +141,36 @@ pub struct Plan {
     pub sources: Vec<Source>,
 }
 
+/// When a file is put in place: those of one turn in any order, and none before all of the turn
+/// before it are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Turn {
+    /// They are what the game and its guard are most likely to hold, and trouble is best met
+    /// before anything else was moved.
+    Programs,
+    Others,
+    /// Until it is back in its place, nobody can start the game through it.
+    Launcher,
+}
+
+impl Turn {
+    pub fn of(path: &GamePath) -> Turn {
+        let key = path.key();
+        if key == gmc_game::fold(LAUNCHER) {
+            Turn::Launcher
+        } else if key == gmc_game::fold(GAME) || key.ends_with(".exe") || key.ends_with(".dll") {
+            Turn::Programs
+        } else {
+            Turn::Others
+        }
+    }
+}
+
 const KIND: &str = "plan";
 
 impl Plan {
     pub fn new(purpose: Purpose, root: Id, start: Option<Version>, target: Version, mut files: Vec<Planned>) -> Plan {
-        // The programs first: they are what the game and its guard are most likely to hold,
-        // and trouble is best met before anything else was moved. The launcher last: until
-        // it is back in its place, nobody can start the game through it.
-        files.sort_by_cached_key(|file| {
-            let key = file.path.key();
-            let rank = if key == gmc_game::fold(LAUNCHER) {
-                2
-            } else if key == gmc_game::fold(GAME) || key.ends_with(".exe") || key.ends_with(".dll") {
-                0
-            } else {
-                1
-            };
-            (rank, key)
-        });
+        files.sort_by_cached_key(|file| (Turn::of(&file.path), file.path.key()));
         Plan { purpose, root, start, target, files, sources: Vec::new() }
     }
 

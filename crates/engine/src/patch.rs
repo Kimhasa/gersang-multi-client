@@ -1,5 +1,7 @@
 //! Bringing clients to the newest version, all of them in one go.
 
+use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,6 +24,7 @@ use crate::mixed;
 use crate::needs::{FromMain, Goal, Planner, Task, differing_from_main};
 use crate::ours::{Lock, Ours};
 use crate::plan::{Plan, Planned, Purpose};
+use crate::pool;
 use crate::reason::{InUse, Reason};
 use crate::record::REMEMBERED;
 use crate::repair::{Blocks, Cure, Sick, make_way};
@@ -50,9 +53,10 @@ pub enum Origin {
 /// Brings the clients in `targets` to the newest version. Linked clients take part whenever
 /// the main one does: their data changes with it.
 ///
-/// All of them take part in one download. They are then changed one after the other: the main
-/// client, the linked ones, the copies. A client that fails is put back and does not keep the
-/// others from being patched, but for the linked ones when it is the main client.
+/// All of them take part in one download. Then the main client and the copies are changed at the
+/// same time, and after them the linked ones, which follow the main one. A client that fails is
+/// put back and does not keep the others from being patched, but for the linked ones when it is
+/// the main client.
 ///
 /// Going on after a pause, after the app was closed or after some of the clients failed is
 /// the same call again: what lies ready is used, and clients that are done are left alone.
@@ -130,6 +134,20 @@ impl Member<'_> {
 
     fn is_linked(&self) -> bool {
         self.form.as_ref().is_some_and(|form| form.kind == Kind::Linked)
+    }
+}
+
+/// What changing a client came to.
+struct Changed {
+    result: Result<Done, Reason>,
+    /// What the folder is like after that, where anything was done to it.
+    state: FolderState,
+    notes: Vec<Note>,
+}
+
+impl From<Reason> for Changed {
+    fn from(reason: Reason) -> Changed {
+        Changed { result: Err(reason), state: FolderState::Unchanged, notes: Vec::new() }
     }
 }
 
@@ -565,46 +583,64 @@ impl<'a> Patching<'a> {
         (donors, locks)
     }
 
-    /// Changes the clients, one after the other.
+    /// Changes the clients. The main one and the copies have nothing to do with each other, and
+    /// are changed at the same time. The linked ones follow the main one, one after the other.
     fn apply(&mut self, mut catalog: Option<&mut Catalog>) -> Result<(), Halt> {
-        let mut order: Vec<usize> = (0..self.members.len()).filter(|at| self.members[*at].task.is_some()).collect();
-        order.sort_by_key(|at| match &self.members[*at] {
-            member if member.client.slot == Slot::Main => 0,
-            member if member.is_linked() => 1,
-            _ => 2,
-        });
+        let (linked, whole): (Vec<usize>, Vec<usize>) = (0..self.members.len())
+            .filter(|at| self.members[*at].task.is_some())
+            .partition(|at| self.members[*at].is_linked());
+        let mut left = linked.len() + whole.len();
         let mut outcome = Ok(());
-        let count = order.len();
-        for (done, at) in order.into_iter().enumerate() {
+        for turn in [whole].into_iter().chain(linked.into_iter().map(|at| vec![at])) {
             if (self.stop)() {
                 return Err(Reason::Stopped.into());
             }
             // The main client may have failed a moment ago.
             self.follow_main();
-            let member = &self.members[at];
-            let Some(task) = member.task.clone() else { continue };
-            // Someone else may have patched it while files were fetched for it.
-            match member.site.is_still_at(task.plan.start) {
-                Ok(true) => {}
-                Ok(false) => {
-                    outcome = Err(Halt::Changed);
-                    continue;
-                }
-                Err(reason) => {
-                    self.settled(at, Err(reason));
-                    continue;
+            let share = turn.len() as f64 / left.max(1) as f64;
+            left -= turn.len();
+            let mut ready = Vec::new();
+            for at in turn {
+                let member = &self.members[at];
+                let Some(task) = &member.task else { continue };
+                // Someone else may have patched it while files were fetched for it.
+                match member.site.is_still_at(task.plan.start) {
+                    Ok(true) => ready.push(at),
+                    Ok(false) => outcome = Err(Halt::Changed),
+                    Err(reason) => self.settled(at, Err(reason)),
                 }
             }
-            let share = 1.0 / (count - done) as f64;
-            self.meter.stage(Stage::Apply(member.client.slot), 0, task.plan.files.len() as u32, share);
-            let applied = if member.is_linked() && !self.is_mending() {
-                self.apply_linked(at, task, catalog.as_deref_mut())
-            } else {
-                self.apply_whole(at, &task.plan)
-            };
-            self.settled(at, applied);
+            self.change(&ready, share, catalog.as_deref_mut());
         }
         outcome
+    }
+
+    /// Changes the clients `turn`, all at the same time.
+    fn change(&mut self, turn: &[usize], share: f64, catalog: Option<&mut Catalog>) {
+        let plans: Vec<&Plan> =
+            turn.iter().filter_map(|at| self.members[*at].task.as_ref()).map(|task| &task.plan).collect();
+        let files = plans.iter().map(|plan| plan.files.len() as u32).sum();
+        let mut slots = turn.iter().map(|at| self.members[*at].client.slot);
+        let Some(first) = slots.next() else { return };
+        self.meter.stage(Stage::Apply(first), 0, files, share);
+        slots.for_each(|slot| self.hands.host.event(Event::Stage(Stage::Apply(slot))));
+        let changed = match turn {
+            [at] if self.members[*at].is_linked() && !self.is_mending() => vec![self.apply_linked(*at, catalog)],
+            _ => {
+                let of = |(at, plan): &(usize, &Plan)| Ok::<_, Infallible>(self.apply_whole(*at, plan));
+                let each: Vec<(usize, &Plan)> = turn.iter().copied().zip(plans).collect();
+                let Ok(changed) = pool::map(&each, each.len(), of);
+                changed
+            }
+        };
+        for (at, changed) in turn.iter().zip(changed) {
+            let member = &mut self.members[*at];
+            member.notes.extend(changed.notes);
+            if changed.state != FolderState::Unchanged {
+                member.state = changed.state;
+            }
+            self.settled(*at, changed.result);
+        }
     }
 
     fn in_use(&self, slot: Slot) -> Result<(), Reason> {
@@ -620,33 +656,43 @@ impl<'a> Patching<'a> {
     }
 
     /// Changes the main client or a copy.
-    fn apply_whole(&mut self, at: usize, plan: &Plan) -> Result<Done, Reason> {
+    fn apply_whole(&self, at: usize, plan: &Plan) -> Changed {
         let (clients, slot) = (self.job.clients, self.members[at].client.slot);
         let _held = if slot == Slot::Main { self.hold_followers() } else { Vec::new() };
-        self.in_use(slot)?;
+        if let Err(reason) = self.in_use(slot) {
+            return reason.into();
+        }
         if slot == Slot::Main
             && let Err(reason) = settle::mark(clients, plan.id(), self.hands)
         {
             settle::unmark(clients, plan.id(), self.hands);
-            return Err(reason);
+            return reason.into();
         }
-        let (applied, state) = self.put_in_place(at, plan);
+        let mut changed = self.put_in_place(at, plan);
         // If it could not be put back, the linked clients stay marked: what they read is
         // neither the old nor the new version.
-        if slot == Slot::Main && matches!(state, FolderState::Unchanged | FolderState::Restored) {
+        if slot == Slot::Main && matches!(changed.state, FolderState::Unchanged | FolderState::Restored) {
             settle::unmark(clients, plan.id(), self.hands);
         }
-        if self.is_mending() && applied.is_ok() {
-            self.is_whole_again(at)?;
+        if self.is_mending() && changed.result.is_ok() {
+            changed.result = self.is_whole_again(at).and(changed.result);
         }
-        applied
+        changed
     }
 
     /// Changes a linked client. The main one is done by now.
-    fn apply_linked(&mut self, at: usize, task: Task, catalog: Option<&mut Catalog>) -> Result<Done, Reason> {
+    fn apply_linked(&self, at: usize, catalog: Option<&mut Catalog>) -> Changed {
+        let mut notes = Vec::new();
+        let mut changed = self.follow(at, catalog, &mut notes).unwrap_or_else(Changed::from);
+        notes.append(&mut changed.notes);
+        Changed { notes, ..changed }
+    }
+
+    fn follow(&self, at: usize, catalog: Option<&mut Catalog>, notes: &mut Vec<Note>) -> Result<Changed, Reason> {
         let Some(main) = self.main.clone() else { return Err(Reason::MainFirst) };
         let member = &self.members[at];
         let (client, slot) = (member.client, member.client.slot);
+        let task = member.task.clone().ok_or(Reason::MainFirst)?;
         let usage = Usage::read(self.job.clients, self.hands.host);
         if let Some(used) = usage.of(slot) {
             return Err(Reason::InUse(used));
@@ -674,17 +720,17 @@ impl<'a> Patching<'a> {
             }
             let files = differing_from_main(&client.dir, &main, task.from_main, self.stop)?;
             if !self.are_compared(&files, plan.target, catalog) {
-                self.members[at].notes.push(Note::NotCompared);
+                notes.push(Note::NotCompared);
             }
             plan = self.take_from_main(at, plan, files, &main)?;
         }
         if plan.all().next().is_some() {
-            return self.put_in_place(at, &plan).0;
+            return Ok(self.put_in_place(at, &plan));
         }
         has_followed(client, &main, &plan, self.hands);
         // There was nothing to put in place, and the plan still waits for it.
-        self.members[at].site.tidy(None, &[]);
-        Ok(Done::UpToDate(plan.target))
+        member.site.tidy(None, &[]);
+        Ok(Changed { result: Ok(Done::UpToDate(plan.target)), state: FolderState::Unchanged, notes: Vec::new() })
     }
 
     /// Whether the server has the same files for this version. It says so only of those that
@@ -696,20 +742,18 @@ impl<'a> Patching<'a> {
         if catalog.load(&versions, self.stop).is_err() {
             return false;
         }
-        let known = catalog.newest(&versions);
-        files.iter().all(|file| {
-            known
-                .iter()
-                .any(|known| known.path.key() == file.path.key() && (known.size, known.crc) == (file.size, file.crc))
-        })
+        let known: HashMap<String, (u64, u32)> =
+            catalog.newest(&versions).iter().map(|file| (file.path.key(), (file.size, file.crc))).collect();
+        files.iter().all(|file| known.get(&file.path.key()) == Some(&(file.size, file.crc)))
     }
 
     /// Copies files of the main client to where those wait that are put in place, and adds
     /// them to the plan.
     fn take_from_main(&self, at: usize, plan: Plan, files: Vec<Planned>, main: &Path) -> Result<Plan, Reason> {
         let member = &self.members[at];
-        let is_replaced = |file: &Planned| files.iter().any(|new| new.path.key() == file.path.key());
-        let mut all: Vec<Planned> = plan.files.iter().filter(|file| !is_replaced(file)).cloned().collect();
+        let replaced: HashSet<String> = files.iter().map(|file| file.path.key()).collect();
+        let is_left = |file: &&Planned| !replaced.contains(&file.path.key());
+        let mut all: Vec<Planned> = plan.files.iter().filter(is_left).cloned().collect();
         all.extend(files.iter().cloned());
         let mut whole = Plan::new(Purpose::Fit, plan.root, plan.start, plan.target, all);
         whole.sources = plan.sources;
@@ -742,36 +786,28 @@ impl<'a> Patching<'a> {
         Ok(whole)
     }
 
-    /// Puts the files of a plan in place, and writes down that it was done. Also says what
-    /// the folder is like after that.
-    fn put_in_place(&mut self, at: usize, plan: &Plan) -> (Result<Done, Reason>, FolderState) {
-        let slot = self.members[at].client.slot;
-        let applied = self.members[at].site.apply(plan, &|| self.in_use(slot));
-        let member = &mut self.members[at];
-        let lost = match applied {
+    /// Puts the files of a plan in place, and writes down that it was done.
+    fn put_in_place(&self, at: usize, plan: &Plan) -> Changed {
+        let member = &self.members[at];
+        let lost = match member.site.apply(plan, &|| self.in_use(member.client.slot)) {
             Ok(lost) => lost,
             Err(Failed { reason, state, lost }) => {
-                member.notes.extend(lost.into_iter().map(Note::Gone));
-                if state != FolderState::Unchanged {
-                    member.state = state;
-                }
-                return (Err(reason), state);
+                return Changed { result: Err(reason), state, notes: lost.into_iter().map(Note::Gone).collect() };
             }
         };
-        member.state = FolderState::Changed;
         self.meter.add(0, plan.files.len() as u32);
         settle::carried_out(self.job.clients, member.client, self.job.records, plan, &lost, self.hands);
         let tidied = member.site.tidy(Some(plan), &lost);
-        member.notes.extend(tidied.kept.into_iter().map(Note::Kept));
+        let mut notes: Vec<Note> = tidied.kept.into_iter().map(Note::Kept).collect();
         if !tidied.is_done {
-            member.notes.push(Note::NotTidied);
+            notes.push(Note::NotTidied);
         }
-        let done = match plan.purpose {
+        let result = match plan.purpose {
             _ if !lost.is_empty() => Err(Reason::Incomplete { paths: lost }),
             Purpose::Mend => Ok(Done::Mended(plan.files.len() as u32)),
             Purpose::Patch | Purpose::Fit => Ok(Done::Patched(plan.target)),
         };
-        (done, FolderState::Changed)
+        Changed { result, state: FolderState::Changed, notes }
     }
 
     pub fn end(self) -> Run {
@@ -913,8 +949,7 @@ pub fn survey(job: &Job, host: &dyn Host) -> Result<Survey, Reason> {
         };
         needs.push(Need { slot: client.slot, version: form.version, what });
     }
-    let mut seen: std::collections::HashSet<String> =
-        plans.iter().flat_map(|shelf| shelf.there.iter().cloned()).collect();
+    let mut seen: HashSet<String> = plans.iter().flat_map(|shelf| shelf.there.iter().cloned()).collect();
     let (mut download, mut files) = (0, 0);
     for file in plans.iter().flat_map(|shelf| &shelf.plan.files) {
         if seen.insert(file.name()) {
@@ -927,16 +962,16 @@ pub fn survey(job: &Job, host: &dyn Host) -> Result<Survey, Reason> {
 /// The files of a plan that wait already, going by their names and lengths.
 struct Waiting {
     plan: Plan,
-    there: Vec<String>,
+    there: HashSet<String>,
 }
 
 impl Waiting {
     fn read(dir: &Path, plan: Plan) -> Waiting {
         let found = crate::disk::list(&Ours::of(dir).fresh()).unwrap_or_default();
-        let is_there = |file: &&Planned| {
-            found.iter().any(|item| item.len == file.size && item.name.to_string_lossy() == file.name())
-        };
-        let there = plan.files.iter().filter(is_there).map(Planned::name).collect();
+        let found: HashMap<String, u64> =
+            found.iter().map(|item| (item.name.to_string_lossy().into_owned(), item.len)).collect();
+        let named = plan.files.iter().map(|file| (file.name(), file.size));
+        let there = named.filter(|(name, size)| found.get(name) == Some(size)).map(|(name, _)| name).collect();
         Waiting { plan, there }
     }
 

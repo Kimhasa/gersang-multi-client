@@ -1,5 +1,6 @@
 //! What each client needs to be of the newest version.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use gmc_game::{GamePath, LAUNCHER, NEXT_LAUNCHER, Stop, Version, fold};
@@ -175,12 +176,11 @@ impl Planner<'_> {
         if sources.iter().all(|source| record.sources.contains(source)) {
             return up_to_date;
         }
+        let known: HashMap<String, (u64, u32)> =
+            record.files.iter().map(|file| (file.path.key(), (file.size, file.crc))).collect();
         let mut files = Vec::new();
         for file in with_both_names(&client.dir, catalog.newest(&versions)) {
-            let is_known = record
-                .files
-                .iter()
-                .any(|old| old.path.key() == file.path.key() && (old.size, old.crc) == (file.size, file.crc));
+            let is_known = known.get(&file.path.key()) == Some(&(file.size, file.crc));
             if !is_known && is_own(&file.path)? && !is_there(&client.dir, &file)? {
                 files.push(file);
             }

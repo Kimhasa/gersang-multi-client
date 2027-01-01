@@ -112,11 +112,12 @@ fn files_are_laid_ready_while_the_game_runs() {
 #[test]
 fn pause_costs_nothing_that_was_fetched() {
     let world = Clients::new(34_800);
-    world.made.limit(Some(4_000_000));
+    world.made.limit(Some(1_000_000));
     let (mut runs, mut ready) = (0, 0);
     let done = loop {
-        let caller = Caller::new();
-        caller.stop_at_step(40);
+        // The first file that is there is the last it waits for.
+        let is_file = |path: &Path| path.parent().is_some_and(|dir| dir.ends_with("new"));
+        let caller = Caller::stopping_when(move |moment| matches!(moment, Moment::Flush(path) if is_file(path)));
         let found = run(&world, &ALL, &caller);
         runs += 1;
         if found.end != End::Paused {
@@ -406,13 +407,18 @@ fn put_up_again(world: &Clients, path: &str) -> Vec<u8> {
 #[test]
 fn linked_client_is_done_with_the_main_one_where_only_shared_files_were_put_up_again() {
     let path = "Assets/Sounds/BGM/town.gbm";
-    let ends = |moment: &Moment| matches!(moment, Moment::Remove(path) if path.ends_with("work/journal"));
-    for caller in [Caller::new(), Caller::dying_when(ends)] {
+    for dies in [false, true] {
         let world = Clients::new(34_803);
         assert_eq!(run(&world, &ALL, &Caller::new()).end, End::Done);
         let bytes = put_up_again(&world, path);
-        run(&world, &ALL, &caller);
-        // The app was ended after the last file of the main client, or was not.
+        // The app is ended after the last file of the main client, or is not.
+        let main = world.root(Slot::Main).to_path_buf();
+        let ends = move |path: &Path| path.starts_with(&main) && path.ends_with("work/journal");
+        run(
+            &world,
+            &ALL,
+            &Caller::dying_when(move |moment| dies && matches!(moment, Moment::Remove(path) if ends(path))),
+        );
         for slot in ALL {
             settle::settle(&world.clients, slot, &world.records, &Caller::new()).unwrap();
         }
@@ -461,27 +467,36 @@ fn linked_client_cannot_be_started_while_the_main_one_is_changed() {
     assert_eq!(world.versions(), [Some(LATEST); 3]);
 }
 
-/// F06: a scanner takes away what was fetched for one client while it is copied for the others,
-/// every time.
+/// F06: a scanner takes away what lies ready for one client whenever something is written for
+/// another, be it that both get it from the server or that it is copied from the first.
 #[test]
 fn f06_files_that_never_stay_are_named() {
-    let mut game = Game::new();
-    let names: Vec<String> = (0..300).map(|at| format!("Assets/Data/{at}.dat")).collect();
-    game.patch(34_805, &names.iter().map(|name| (name.as_str(), 500)).collect::<Vec<_>>());
-    let world = Clients::of(game, LATEST);
-    let [from, to] = [Slot::Main, Slot::Third].map(|slot| Ours::of(world.root(slot)).fresh());
-    let caller = Caller::watching(move |moment| {
-        if matches!(moment, Moment::Create(path) if path.starts_with(&to)) {
-            for item in fs::read_dir(&from).unwrap() {
-                let _ = fs::remove_file(item.unwrap().path());
-            }
+    for is_copied in [false, true] {
+        let mut game = Game::new();
+        let names: Vec<String> = (0..300).map(|at| format!("Assets/Data/{at}.dat")).collect();
+        game.patch(34_805, &names.iter().map(|name| (name.as_str(), 500)).collect::<Vec<_>>());
+        let world = Clients::of(game, LATEST);
+        if is_copied {
+            assert_eq!(patch(&world.job(), &[Slot::Main], Until::Ready, &Caller::new()).end, End::Done);
         }
-    });
-    let found = run(&world, &ALL, &caller);
-    assert!(matches!(&found.end, End::Failed(Reason::Taken { path }) if path.is_in("Assets/Data")), "{found:?}");
-    assert_eq!(world.versions(), [Some(LATEST); 3]);
-    assert_eq!(run(&world, &ALL, &Caller::new()).end, End::Done);
-    assert_eq!(world.versions(), [Some(34_805); 3]);
+        let [from, to] = [Slot::Main, Slot::Third].map(|slot| Ours::of(world.root(slot)).fresh());
+        let caller = Caller::watching(move |moment| {
+            if matches!(moment, Moment::Create(path) if path.starts_with(&to)) {
+                for item in fs::read_dir(&from).unwrap() {
+                    let _ = fs::remove_file(item.unwrap().path());
+                }
+            }
+        });
+        let found = run(&world, &ALL, &caller);
+        let main = result(&found, Slot::Main);
+        assert!(matches!(main, Err(Reason::Taken { path }) if path.is_in("Assets/Data")), "{is_copied}: {found:?}");
+        // It says so of the one that lacks them, and the other has all of them.
+        assert_eq!(result(&found, Slot::Second), &Err(Reason::MainFirst));
+        assert_eq!(world.versions(), [Some(LATEST), Some(LATEST), Some(34_805)]);
+        assert_eq!(run(&world, &ALL, &Caller::new()).end, End::Done);
+        assert_eq!(world.versions(), [Some(34_805); 3]);
+        assert!(ALL.iter().all(|slot| world.is_clean(*slot)));
+    }
 }
 
 #[test]
