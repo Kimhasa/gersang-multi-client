@@ -1,0 +1,50 @@
+[package]
+name = "gersang-multi-client"
+description = "Runs and patches several clients of Gersang"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+# The `_lib` suffix keeps the lib name from clashing with the bin name on Windows
+# (https://github.com/rust-lang/cargo/issues/8519).
+name = "gersang_multi_client_lib"
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+gmc-desktop = { path = "../crates/desktop" }
+gmc-game = { path = "../crates/game" }
+gmc-engine = { path = "../crates/engine" }
+url = "2"
+getrandom = "0.4"
+zeroize = { version = "1", features = ["serde"] }
+# What the settings code is sealed with: a slow key from the user's words, and a cipher that
+# notices every change.
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
+data-encoding = "2"
+# Whether an installer of a newer version was signed with the key of this app.
+minisign-verify = "0.3"
+# Reads the news of the homepage. TLS is left to Windows, as in `gmc-game`.
+ureq = { version = "3.6", default-features = false, features = ["native-tls-no-default"] }
+# The browsers of the accounts, and the dialog a folder is picked in. Both are the versions
+# Tauri brings along itself: what it hands out is of their types.
+webview2-com = "0.39"
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_System_Com",
+  "Win32_System_LibraryLoader",
+  "Win32_System_SystemInformation",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell",
+  "Win32_UI_Shell_Common",
+  "Win32_UI_WindowsAndMessaging",
+] }

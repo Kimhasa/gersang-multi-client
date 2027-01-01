@@ -1,0 +1,13 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "What the pages of the app may ask of Tauri itself: to hear what the backend says, and to have the window minimized, closed and dragged. Everything else they ask is one of the app's own commands. The browsers of the accounts are none of Tauri's and can ask nothing at all.",
+  "windows": ["main", "site"],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "core:window:allow-minimize",
+    "core:window:allow-close",
+    "core:window:allow-start-dragging"
+  ]
+}

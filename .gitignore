@@ -1,0 +1,25 @@
+# Frontend
+node_modules
+/build
+vite.config.ts.timestamp-*
+.env
+.env.*
+!.env.example
+
+# Rust
+/target
+# Local-only cargo settings (build output location differs per machine)
+/.cargo/config.toml
+# Made by the app's build
+/src-tauri/gen/schemas
+
+# Built app, copied here for convenience
+/dist
+
+# Working notes and study material, kept on this PC only
+/research
+/docs
+/reference
+
+# Measurement tools and their records (the records name this PC's account and folders)
+/bench

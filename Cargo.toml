@@ -1,0 +1,33 @@
+[workspace]
+resolver = "3"
+members = ["src-tauri", "crates/game", "crates/engine", "crates/desktop", "crates/stage"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# https://tauri.app/concept/size/#cargo-configuration
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+strip = true
+
+# What unpacks, checks and seals gigabytes is built with optimizations in every build: a test
+# that patches a whole install would take minutes otherwise.
+[profile.dev.package.crc32fast]
+opt-level = 3
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+[profile.dev.package.simd-adler32]
+opt-level = 3
+[profile.dev.package.zlib-rs]
+opt-level = 3
+[profile.dev.package.lzma-rust2]
+opt-level = 3
+# The key of a settings code is made to take long. Without optimizations it takes a minute.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3

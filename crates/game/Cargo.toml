@@ -1,0 +1,31 @@
+[package]
+name = "gmc-game"
+description = "What is known of the game: its folders, its versions and the server its patches come from"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+crc32fast = "1.5"
+# Reads the Korean the lists of the patch server are written in.
+encoding_rs = "0.8"
+# The zlib-rs backend, chosen for how fast it inflates.
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+# Reads the list of files in the full install, and in the engine the install itself.
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "optimization"] }
+# TLS is left to Windows: it judges the certificates, as it does for every other program, and
+# trusts what the user has made it trust, a virus scanner that looks into HTTPS for one.
+ureq = { version = "3.6", default-features = false, features = ["native-tls-no-default"] }
+
+[target.'cfg(windows)'.dependencies]
+# Which programs are running and from where. Asked of Windows directly, so that nothing more
+# is asked of another program than where its executable is.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+crc32fast = "1.5"
+gmc-stage = { path = "../stage" }

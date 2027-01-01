@@ -1,0 +1,13 @@
+[package]
+name = "gmc-stage"
+description = "A made-up game folder and a server for its patches, to try the app and its engine on"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+crc32fast = "1.5"
+encoding_rs = "0.8"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "encoder", "optimization"] }
