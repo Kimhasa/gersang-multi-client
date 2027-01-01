@@ -9,7 +9,7 @@ use gmc_game::MARK;
 
 use super::*;
 use crate::host::Moment;
-use crate::testing::{Caller, Tree, tree_of, write_tree};
+use crate::testing::{Caller, Tree, new_folder, tree_of, write_tree};
 
 const OLD: u32 = 34_800;
 const NEW: u32 = 34_804;
@@ -94,7 +94,7 @@ struct World {
 
 impl World {
     fn new(purpose: Purpose) -> World {
-        let dir = tempfile::Builder::new().prefix("gmc \u{ac70}\u{c0c1} ").tempdir().unwrap();
+        let dir = new_folder();
         write_tree(dir.path(), &old_tree());
         let target = if purpose == Purpose::Mend { OLD } else { NEW };
         let plan = plan_for(dir.path(), purpose, OLD, target);

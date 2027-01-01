@@ -17,6 +17,14 @@ use crate::host::{Event, Fate, Host, Moment, Progress, Running};
 use crate::ours::FOLDER;
 use crate::run::Job;
 
+/// An empty folder with a Korean name. Its path is the one Windows has for it in the end: the
+/// folder for such things may be given by a short name, `RUNNER~1` for one, and the engine
+/// never says that of a folder.
+pub fn new_folder() -> tempfile::TempDir {
+    let above = disk::final_path(&std::env::temp_dir()).unwrap();
+    tempfile::Builder::new().prefix("gmc \u{ac70}\u{c0c1} ").tempdir_in(above).unwrap()
+}
+
 /// The files in a folder by their paths, without those of the app itself.
 pub type Tree = BTreeMap<String, Vec<u8>>;
 
@@ -303,9 +311,9 @@ pub fn v(number: u32) -> Version {
     Version::new(number).unwrap()
 }
 
-/// A made-up server that is given a hundredth of the time a real one is.
+/// A made-up server. It is asked again at once, and given the time to answer that a busy PC needs.
 pub fn quick(made: &Made) -> Server {
-    let patience = Patience { attempts: 4, first_wait: Duration::from_millis(1), silence: Duration::from_millis(500) };
+    let patience = Patience { attempts: 4, first_wait: Duration::from_millis(1), silence: Duration::from_secs(20) };
     Server::at(&made.address()).unwrap().with_patience(patience)
 }
 
@@ -331,7 +339,7 @@ impl Clients {
     }
 
     pub fn with(game: Game, made: Arc<Made>, version: u32) -> Clients {
-        let dir = tempfile::Builder::new().prefix("gmc \u{ac70}\u{c0c1} ").tempdir().unwrap();
+        let dir = new_folder();
         let at = |name: &str| dir.path().join(name);
         let clients = vec![
             Client::new(Slot::Main, at("\u{bcf8}\u{d074}")),

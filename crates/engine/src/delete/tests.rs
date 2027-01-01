@@ -122,7 +122,7 @@ fn links_in_the_folder_are_never_followed() {
     fs::write(photos.join("a.jpg"), "photo").unwrap();
     let before = [stamps_of(main_of(&world)), stamps_of(&photos)];
     // The last of these was made by hand, and only goes as far as the game does.
-    for (dir, left) in [(&own, &[][..]), (&world.root(Slot::Third).to_path_buf(), &["loop", "photos"])] {
+    for (dir, is_own) in [(&own, true), (&world.root(Slot::Third).to_path_buf(), false)] {
         make_junction(&dir.join("photos"), &photos).unwrap();
         make_junction(&dir.join("loop"), dir).unwrap();
         make_junction(&dir.join("Assets/Data/main"), main_of(&world)).unwrap();
@@ -130,14 +130,19 @@ fn links_in_the_folder_are_never_followed() {
         make_junction(&dir.join("Assets/Data/Table/one"), &dir.join("Assets")).unwrap();
         make_junction(&dir.join("Assets/Config/gone"), &world.path("gone")).unwrap();
         make_junction(&dir.join("TempFiles"), &photos).unwrap();
+        let mut left = vec!["loop", "photos"];
         // These can only be made with rights that not everybody has.
         if make_symlink(&dir.join("Assets/Data/folder"), main_of(&world)) {
             assert!(make_symlink(&dir.join("Online/file"), &main_of(&world).join("Gersang.exe")));
             assert!(make_symlink(&dir.join("d3d9.dll"), &main_of(&world).join("Gersang.exe")));
+            left.insert(0, "d3d9.dll");
+        }
+        if is_own {
+            left.clear();
         }
         assert_eq!(delete(&world.clients, dir, &Caller::new()).unwrap().left, left);
         assert_eq!([stamps_of(main_of(&world)), stamps_of(&photos)], before);
-        assert_eq!(dir.exists(), !left.is_empty());
+        assert_eq!(dir.exists(), !is_own);
     }
 }
 

@@ -19,7 +19,7 @@ use crate::ours::FOLDER;
 use crate::reason::{Broken, Overlap, Refusal};
 use crate::run::Done;
 use crate::settle::settle;
-use crate::testing::{Caller, Clients, each_in, quick, tree_of, v};
+use crate::testing::{Caller, Clients, each_in, new_folder, quick, tree_of, v};
 
 const LATEST: u32 = 34_804;
 const INSTALLED: u32 = 34_800;
@@ -40,7 +40,7 @@ impl World {
     }
 
     fn with(game: &Game, made: &Arc<Made>) -> World {
-        let dir = tempfile::Builder::new().prefix("gmc \u{ac70}\u{c0c1} ").tempdir().unwrap();
+        let dir = new_folder();
         World { dir, game: game.clone(), made: made.clone(), server: quick(made) }
     }
 

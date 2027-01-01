@@ -258,10 +258,14 @@ fn f06_client_that_lacks_a_file_is_not_taken_for_whole() {
     for way in WAYS {
         let world = World::new();
         let victim = world.new.join("Gersang.exe");
-        // As long as it is written it cannot be taken.
+        // As long as it is written it cannot be taken. Another file waits until it is gone.
+        let taken = move |_| {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            fs::remove_file(&victim).is_ok()
+        };
         let caller = Caller::watching(move |moment| {
-            if matches!(moment, Moment::Create(_) | Moment::Flush(_)) {
-                let _ = fs::remove_file(&victim);
+            if matches!(moment, Moment::Create(path) if path.ends_with("Korean.gts")) {
+                assert!((0..10_000).any(&taken));
             }
         });
         let paths = vec![GamePath::new("Gersang.exe").unwrap()];
